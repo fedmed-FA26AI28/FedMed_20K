@@ -1,6 +1,7 @@
 # FedMedAI: Execution and Run Guide
 
 This document provides complete instructions for executing the **FedMedAI** system across three primary operational modes:
+
 1. **Centralized Baseline Training on PC**: Train CNN models on the full dataset without federation to establish the empirical upper-bound benchmark.
 2. **Distributed FL on Multiple Physical Devices (PC & Jetson Cluster)**: Run Federated Learning across real machines connected over local network (LAN) using TCP/gRPC sockets.
 3. **Automated Multi-Strategy Simulation Benchmark**: Run automated multi-client FL simulations locally on a single machine across partition schemes and strategies.
@@ -12,20 +13,27 @@ This document provides complete instructions for executing the **FedMedAI** syst
 Activate the project Python virtual environment:
 
 - **Windows PowerShell**:
+
   ```powershell
   D:\FPT\KLTN\FED\.venv\Scripts\Activate.ps1
   ```
+
 - **Linux (Ubuntu PC / Jetson)**:
+  
   ```bash
   source .venv/bin/activate
   ```
 
 Verify neural network architectures:
+
 - **Baseline CNN** (~570K parameters, classic 4-layer CNN without BatchNorm matching FedSLD ISBI 2022):
+
   ```bash
   python -m models.baseline
   ```
+
 - **BaselineBN** (~570K parameters, classic 4-layer CNN with BatchNorm for FedBN / FedBNS experiments):
+  
   ```bash
   python -m models.baseline_bn
   ```
@@ -39,14 +47,19 @@ Centralized training optimizes the model on the full training set without partit
 ### 1.1. Execution Examples
 
 - **Default Execution** (100 epochs, batch size 256, initial lr 0.01):
+
   ```bash
   python -m experiments.train_centralized --config configs/experiment.yaml
   ```
+
 - **Custom Hyperparameters** (e.g. 50 epochs on PathMNIST with AdamW optimizer):
+  
   ```bash
   python -m experiments.train_centralized --dataset pathmnist --model baseline_bn --optimizer adamw --epochs 50 --batch_size 64 --lr 0.001
   ```
+
 - **Linux Background Execution (`nohup`)**:
+  
   ```bash
   nohup python3 -m experiments.train_centralized --dataset pathmnist --epochs 100 --batch_size 256 > centralized.log 2>&1 &
   tail -f centralized.log
@@ -55,6 +68,7 @@ Centralized training optimizes the model on the full training set without partit
 ### 1.2. Output Artifacts
 
 Artifacts are automatically saved to `results/centralized/<timestamp>/` (or `results/centralized/<name>/` when `--name` is provided):
+
 - `best_model.pth`: Model weights achieving the highest validation accuracy.
 - `training_curves.png`: Loss and accuracy curves across training and validation epochs.
 - `confusion_matrix.png`: Test set confusion matrix.
@@ -91,7 +105,7 @@ Artifacts are automatically saved to `results/centralized/<timestamp>/` (or `res
 
 This operational mode deploys Federated Learning across multiple physical devices communicating over local network (LAN) via TCP/gRPC sockets.
 
-```
+```ps
        ┌────────────────────────────────────────────────────────┐
        │   FL Server (Central PC / Ubuntu Server)               │
        │   IP Address: 192.168.1.100 : 8080                     │
@@ -109,39 +123,41 @@ This operational mode deploys Federated Learning across multiple physical device
 Generate non-IID partition splits with paired local test sets on the server (or locally on each client machine):
 
 - **Dirichlet Non-IID** ($\alpha = 0.3$, 3 clients):
+  
   ```bash
   python -m experiments.run_partition --num_clients 3 --dataset bloodmnist --partition_mode dirichlet_0.3 --seed 42 --local_test
   ```
+
 - **Practical Non-IID** (Simulating institution size disparity, 12 clients):
+  
   ```bash
   python -m experiments.run_partition --num_clients 12 --dataset pathmnist --partition_mode practical --seed 42 --local_test
   ```
+
 - **Pathological Non-IID** (Random class assignment, 12 clients):
+  
   ```bash
   python -m experiments.run_partition --num_clients 12 --dataset dermamnist --partition_mode pathological --seed 42 --local_test
   ```
 
 Partition artifacts are saved to `data/partitions/`:
+
 - `partition_<dataset>_<mode>_localtest_seed<seed>_clients<num>.json`: Contains `client_indices` for training and `test_indices` for local client evaluation.
+
 - `data/partitions/plots/dist_<dataset>_<mode>_localtest_seed<seed>_clients<num>.png`: Visual distribution comparison chart.
 
 ### 2.2. Server Execution (`server/server.py`)
 
 1. Verify server LAN IP address (e.g. `192.168.1.100` via `ipconfig` on Windows or `hostname -I` on Linux).
-2. Allow inbound traffic on port 8080:
-   - **Windows (PowerShell as Admin)**:
-     ```powershell
-     New-NetFirewallRule -DisplayName "Flower FL Server 8080" -Direction Inbound -LocalPort 8080 -Protocol TCP -Action Allow
-     ```
-   - **Linux**:
-     ```bash
-     sudo ufw allow 8080/tcp
-     ```
-3. Launch FL Server using `configs/experiment.yaml`:
+
+2. Launch FL Server using `configs/experiment.yaml`:
+  
    ```bash
    python -m server.server --config configs/experiment.yaml
    ```
+  
    Or override parameters directly via CLI:
+  
    ```bash
    # Launch Proposed Strategy (FedBN + SCAFFOLD) for 12 clients over 40 rounds:
    python -m server.server --strategy proposed --model baseline_bn --rounds 40 --min_clients 12 --local_test --host 0.0.0.0 --port 8080
@@ -155,17 +171,22 @@ Partition artifacts are saved to `data/partitions/`:
 
 ### 2.3. Client Execution (`client/client.py`)
 
-Run client instances on each physical machine pointing to the server address:
+Run client instances on each physical machine pointing to the server address (Replace the `192.168.1.100` with your server ip):
 
 - **Client 0 (PC Node)**:
+  
   ```bash
   python -m client.client --config configs/experiment.yaml --client_id 0 --server_address 192.168.1.100:8080 --device_type pc
   ```
+
 - **Client 1 (NVIDIA Jetson Orin)**:
+  
   ```bash
   python3 -m client.client --config configs/experiment.yaml --client_id 1 --server_address 192.168.1.100:8080 --device_type jetson_orin
   ```
+
 - **Client 2 (NVIDIA Jetson Nano)**:
+  
   ```bash
   python3 -m client.client --config configs/experiment.yaml --client_id 2 --server_address 192.168.1.100:8080 --device_type jetson_nano
   ```
@@ -173,6 +194,7 @@ Run client instances on each physical machine pointing to the server address:
 ### 2.4. CLI Options Reference for Server & Client
 
 #### Server Options (`server/server.py`)
+
 | Option | Type | Default | Description |
 | :--- | :---: | :---: | :--- |
 | `--config` | `str` | `configs/experiment.yaml` | Path to YAML experiment configuration file. |
@@ -230,68 +252,11 @@ Run client instances on each physical machine pointing to the server address:
 
 ---
 
-## 3. NVIDIA Jetson Edge Cluster Deployment
-
-For physical deployments on embedded NVIDIA Jetson hardware (Jetson AGX Orin, Orin Nano, and Jetson Nano):
-
-### 3.1. Power Modes and Clock Locking
-
-Lock hardware clocks to maximum frequencies before benchmarking to ensure consistent execution latency:
-
-- **NVIDIA Jetson Orin**:
-  ```bash
-  sudo nvpmodel -m 0          # MAXN power mode
-  sudo jetson_clocks          # Lock CPU and GPU to maximum frequencies
-  ```
-- **NVIDIA Jetson Nano**:
-  ```bash
-  sudo nvpmodel -m 0          # 10W MAX power mode
-  sudo jetson_clocks          # Lock clocks
-  ```
-
-### 3.2. Hardware Telemetry Monitoring
-
-Monitor hardware resource utilization and power draw during training:
-```bash
-# Log hardware telemetry every 1 second:
-sudo tegrastats --interval 1000 --logfile ~/FedMedAI/tegrastats_client.log &
-
-# Live interactive dashboard:
-jtop
-```
-
-### 3.3. Remote Cluster Automation Scripts
-
-Manage multiple edge devices simultaneously via SSH:
-
-- **Start Cluster (`scripts/start_cluster.sh`)**:
-  ```bash
-  #!/bin/bash
-  SERVER="192.168.1.100:8080"
-  DEVICES=("192.168.1.101" "192.168.1.102" "192.168.1.103")
-  for i in "${!DEVICES[@]}"; do
-    IP=${DEVICES[$i]}
-    echo "Starting Client $i on $IP..."
-    ssh -n jetson@$IP "cd ~/FedMedAI && nohup python3 -m client.client --config configs/experiment.yaml --client_id $i --server_address $SERVER > ~/FedMedAI/client_$i.log 2>&1 &"
-  done
-  ```
-- **Stop Cluster (`scripts/stop_cluster.sh`)**:
-  ```bash
-  #!/bin/bash
-  DEVICES=("192.168.1.101" "192.168.1.102" "192.168.1.103")
-  for IP in "${DEVICES[@]}"; do
-    ssh -n jetson@$IP "pkill -f 'client.client'"
-  done
-  echo "All client processes terminated."
-  ```
-
----
-
-## 4. Automated Multi-Strategy Simulation Benchmark
+## 3. Automated Multi-Strategy Simulation Benchmark
 
 The simulation harness ([`experiments/run_simulation.py`](file:///D:/FPT/KLTN/FED/FedMedAI_Study/experiments/run_simulation.py)) enables automated, multi-run benchmarking locally on a single machine across multiple datasets, non-IID partitions, and FL strategies using [`configs/simulation.yaml`](file:///D:/FPT/KLTN/FED/FedMedAI_Study/configs/simulation.yaml).
 
-### 4.1. Supported Benchmark Strategies
+### 3.1. Supported Benchmark Strategies
 
 | Strategy | Local BN (FedBN) | Control Variates (SCAFFOLD) | Addressed Challenge |
 | :--- | :---: | :---: | :--- |
@@ -304,38 +269,45 @@ The simulation harness ([`experiments/run_simulation.py`](file:///D:/FPT/KLTN/FE
 | `fedsol` | No | No | **Self-Centered Optimization (FedSOL)**: ExpSAM adversarial proximal perturbation against frozen round-start global reference model. |
 | `fedswitch` | No | No | **Stage-Switching FL (FedSwitch)**: Two-phase framework switching from balanced aggregation with DP Laplace noise to standard aggregation at round $R^*$. |
 
-### 4.2. Running Simulations
+### 3.2. Running Simulations
 
 - **Execute Default Simulation Grid**:
+  
   ```bash
   python -m experiments.run_simulation --config configs/simulation.yaml
   ```
+
 - **Single Fast Verification Run** (1 round, 2 clients, FedAvg):
+  
   ```bash
   python -m experiments.run_simulation --rounds 1 --local_epochs 1 --num_clients 2 --strategies fedavg --partitions dirichlet_1.0
   ```
+
 - **Paper Baseline Replication** (FedSLD Table 2: 12 clients, Practical partition, SGD lr=0.01, batch 256, 80 rounds):
+
   ```bash
   python -m experiments.run_simulation --datasets pathmnist --partitions practical --strategies fedavg --model baseline --optimizer sgd --learning_rate 0.01 --lr_mode fixed --batch_size 256 --rounds 80 --local_test
   ```
+
 - **FedSOL Benchmark Run with AdamW** (40 rounds, PathMNIST, baseline_bn, ExpSAM rho=0.05, loss_type=kl):
+  
   ```bash
   python -m experiments.run_simulation --datasets pathmnist --partitions practical --strategies fedsol --model baseline_bn --optimizer adamw --learning_rate 0.001 --fedsol_rho 0.05 --fedsol_loss_type kl --fedsol_temperature 3.0 --rounds 40 --num_clients 12 --local_test
   ```
+
 - **FedSwitch Benchmark Run with DP Histogram** (40 rounds, PathMNIST, coverage=0.9, epsilon=1.0, C=50):
+
   ```bash
   python -m experiments.run_simulation --datasets pathmnist --partitions practical --strategies fedswitch --model baseline_bn --optimizer sgd --learning_rate 0.01 --fedswitch_coverage 0.9 --fedswitch_epsilon 1.0 --fedswitch_c_bound 50 --rounds 40 --num_clients 12 --local_test
   ```
+
 - **Benchmark Run with Optional Gradient Clipping** (e.g. clipping L2 norm to 1.0):
+
   ```bash
   python -m experiments.run_simulation --datasets pathmnist --partitions practical --strategies fedsol --model baseline_bn --optimizer adamw --clip_grad_norm 1.0 --rounds 40 --local_test
   ```
-- **Full Benchmark Suite on DermaMNIST**:
-  ```bash
-  python -m experiments.run_simulation --datasets dermamnist --partitions practical pathological --strategies fedavg fedprox fedbn scaffold proposed --model baseline_bn --rounds 40 --num_clients 12 --local_test
-  ```
 
-### 4.3. Simulation Output Structure
+### 3.3. Simulation Output Structure
 
 Simulation outputs are compiled in `results/simulation/<name_or_timestamp>/`:
 - `simulation_summary.csv`: Aggregated accuracy, BMCTA, BTA, loss, and runtime metrics for all runs.
@@ -348,7 +320,7 @@ Simulation outputs are compiled in `results/simulation/<name_or_timestamp>/`:
 - `<dataset>_compare_runtime_barchart.png`: Runtime comparison bar chart.
 - `<dataset>/<partition>/<strategy>/`: Individual run artifacts (models, CSVs, parameter dynamics).
 
-### 4.4. CLI Options Reference for Simulation (`experiments/run_simulation.py`)
+### 3.4. CLI Options Reference for Simulation (`experiments/run_simulation.py`)
 
 | CLI Option | Config Key (`configs/simulation.yaml`) | Default | Description |
 | :--- | :--- | :---: | :--- |
