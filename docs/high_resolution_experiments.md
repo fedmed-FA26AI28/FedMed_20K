@@ -126,9 +126,25 @@ Use a writable repository checkout, enable a T4 and Internet for initial data
 downloads, and run commands from the repository root. Install the training
 dependencies if the notebook image lacks them:
 
-```bash
-pip install medmnist 'flwr>=1.15' filelock numpy pandas scikit-learn matplotlib seaborn psutil PyYAML
+In a Kaggle notebook, install and launch with the same interpreter. Run this
+Python cell once per fresh session:
+
+```python
+import subprocess
+import sys
+
+subprocess.run([
+    sys.executable, "-m", "pip", "install",
+    "medmnist>=3.0.0", "flwr>=1.15.0", "filelock",
+    "numpy", "pandas", "scikit-learn", "matplotlib", "seaborn", "psutil", "PyYAML",
+], check=True)
 ```
+
+For a terminal, use `python -m pip install` with that terminal's experiment
+interpreter. A standalone `pip` command can target a different environment.
+The runner uses its own `sys.executable` for training workers and checks missing
+training packages before launching them with `--execute`. This presence check
+does not validate package versions or CUDA binary compatibility.
 
 PyTorch/torchvision must match the notebook's CUDA environment. No GUI is needed.
 The `experiments.simulation_client` wrapper serializes GPU train/evaluate work
@@ -146,6 +162,26 @@ Run centralized + FedAvg + FedBNS for two rounds on BloodMNIST-128:
 python -m experiments.run_high_resolution --stage smoke --execute
 python -m experiments.summarize_high_resolution results/high_resolution/smoke
 ```
+
+The notebook equivalent runs the summary only after successful training:
+
+```python
+from pathlib import Path
+import subprocess
+import sys
+
+repo = Path("/kaggle/working/FedMed_20K")
+subprocess.run([sys.executable, "-m", "experiments.run_high_resolution",
+                "--stage", "smoke", "--execute"], cwd=repo, check=True)
+subprocess.run([sys.executable, "-m", "experiments.summarize_high_resolution",
+                "results/high_resolution/smoke"], cwd=repo, check=True)
+```
+
+If an earlier attempt failed immediately with `ModuleNotFoundError: medmnist`,
+install it into the interpreter named in the traceback and rerun the same smoke
+command. That import failure produced no trained results, so the prepared
+manifest/configuration directories can be reused. A summary of zero verified
+runs is the expected consequence of that failure, not an accuracy result.
 
 Keep the smoke results out of the final research table. Check loss, confusion
 counts, client participation, RAM/VRAM, runtime and checkpoint inference. Use a

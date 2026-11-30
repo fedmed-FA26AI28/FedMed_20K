@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import yaml
+from utils.dependency_check import require_training_dependencies
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -93,6 +94,11 @@ def main():
     parser.add_argument("--execute", action="store_true", help="Run training; default only writes manifest/configs")
     parser.add_argument("--resume", action="store_true", help="Skip only verified complete jobs with matching configuration")
     args = parser.parse_args()
+    if args.execute:
+        try:
+            require_training_dependencies()
+        except RuntimeError as exc:
+            parser.exit(2, f"{exc}\n")
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     if args.data_root:
         config["data_root"] = str(Path(args.data_root).resolve())
