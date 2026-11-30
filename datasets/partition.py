@@ -89,6 +89,28 @@ def load_hardware_config(client_id: int = None, device_type: str = None) -> Dict
 # Partition
 # ─────────────────────────────────────────────────────────────
 
+def iid_partition(dataset, num_clients: int, seed: int = 42, test_dataset=None):
+    """Stratified, balanced IID reference with disjoint exhaustive sample indices."""
+    if num_clients < 1:
+        raise ValueError("num_clients must be positive")
+
+    def split(data, split_seed):
+        rng = np.random.RandomState(split_seed)
+        labels = _extract_labels(data).reshape(-1)
+        clients = [[] for _ in range(num_clients)]
+        for label in np.unique(labels):
+            indices = np.flatnonzero(labels == label)
+            rng.shuffle(indices)
+            for cid, chunk in enumerate(np.array_split(indices, num_clients)):
+                clients[cid].extend(chunk.tolist())
+        for indices in clients:
+            rng.shuffle(indices)
+        return clients
+
+    train = split(dataset, seed)
+    return train if test_dataset is None else (train, split(test_dataset, seed + 1))
+
+
 def dirichlet_partition(dataset, num_clients: int, alpha: float, seed: int = 42,
                         test_dataset=None) -> Union[List[List[int]], Tuple[List[List[int]], List[List[int]]]]:
     """Partition dataset following Dirichlet distribution (Non-IID).

@@ -26,6 +26,7 @@ import timeit
 import signal
 import threading
 import datetime
+from pathlib import Path
 from logging import INFO, WARNING
 from typing import Dict, List, Optional, Tuple, Any
 
@@ -56,6 +57,10 @@ from flwr.server.server import evaluate_clients
 
 from models import get_model, set_seed, get_parameters, set_parameters
 from algorithms import get_strategy
+from client.evaluate import evaluate as evaluate_classifier
+from monitoring.classification import aggregate_evaluation_metrics, scalar_classification_metrics
+from monitoring.experiment import ExperimentMetrics
+from utils.experiment_config import add_image_arguments, hardware_metadata, file_sha256, partition_alpha
 from monitoring.metrics import FLMetricsRecorder
 from utils.path_utils import sanitize_run_name
 from monitoring.network import get_device_ipv4
@@ -263,6 +268,8 @@ class FedMedAIServer(fl.server.Server):
                 )
                 for p in retry_proxies
             ]
+            if hasattr(self.strategy, "experiment_metrics"):
+                self.strategy.experiment_metrics.record_dispatch(server_round, "evaluate_retry", retry_instructions)
             r_results, r_failures = evaluate_clients(
                 retry_instructions,
                 max_workers=self.max_workers,
@@ -412,12 +419,15 @@ def _get_evaluate_fn(
     num_classes: int = 8,
     recorder: Optional[FLMetricsRecorder] = None,
     model_name: str = "baseline_bn",
+    image_size: int = 28,
+    adaptive_pool: bool = False,
+    data_root: str = None,
 ):
     """Return a server-side evaluation function for centralized evaluation on test set."""
     from datasets.medmnist_code import get_medmnist_datasets
     from torch.utils.data import DataLoader
 
-    _, _, test_dataset, _ = get_medmnist_datasets(dataset_name, download=True)
+    _, _, test_dataset, _ = get_medmnist_datasets(dataset_name, download=True, load_val=False, image_size=image_size, data_root=data_root)
     test_loader = DataLoader(test_dataset, batch_size=64, shuffle=False, num_workers=0)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -426,28 +436,12 @@ def _get_evaluate_fn(
         parameters_ndarrays: List[np.ndarray],
         config: Dict[str, Scalar],
     ) -> Optional[Tuple[float, Dict[str, Scalar]]]:
-        model = get_model(model_name, num_classes=num_classes).to(device)
+        model = get_model(model_name, num_classes=num_classes, input_size=(image_size, image_size), adaptive_pool=adaptive_pool).to(device)
         set_parameters(model, parameters_ndarrays)
         model.eval()
 
-        criterion = torch.nn.CrossEntropyLoss()
-        total_loss = 0.0
-        correct = 0
-        total = 0
-
-        with torch.no_grad():
-            for images, labels in test_loader:
-                images = images.to(device)
-                labels = labels.view(-1).long().to(device)
-                outputs = model(images)
-                loss = criterion(outputs, labels)
-                total_loss += loss.item() * images.size(0)
-                _, predicted = torch.max(outputs.data, 1)
-                total += labels.size(0)
-                correct += (predicted == labels).sum().item()
-
-        avg_loss = total_loss / total if total > 0 else 0.0
-        accuracy = correct / total if total > 0 else 0.0
+        avg_loss, class_metrics = evaluate_classifier(model, test_loader, device, num_classes)
+        accuracy = class_metrics["accuracy"]
 
         if recorder is not None:
             recorder.record_eval_results(
@@ -464,7 +458,7 @@ def _get_evaluate_fn(
             f"{'='*60}\n"
         )
 
-        return float(avg_loss), {"accuracy": float(accuracy)}
+        return float(avg_loss), scalar_classification_metrics(class_metrics)
 
     return evaluate
 
@@ -594,11 +588,7 @@ def _evaluate_metrics_aggregation_fn(
     eval_metrics: List[Tuple[int, Dict[str, Scalar]]],
 ) -> Dict[str, Scalar]:
     """Aggregate evaluation metrics from clients (weighted average accuracy)."""
-    total_examples = sum(n for n, _ in eval_metrics)
-    weighted_acc = sum(
-        n * float(m.get("accuracy", 0.0)) for n, m in eval_metrics
-    )
-    return {"accuracy": weighted_acc / total_examples if total_examples > 0 else 0.0}
+    return aggregate_evaluation_metrics(eval_metrics)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -627,6 +617,8 @@ def main():
         description="FedMedAI FL Server with Configurable LR Scheduling, Early Stopping, and YAML config",
         parents=[pre_parser],
     )
+    add_image_arguments(parser, yaml_cfg)
+    parser.add_argument("--target_accuracy", type=float, default=yaml_cfg.get("target_accuracy", 0.9))
     parser.add_argument(
         "--dataset",
         type=str,
@@ -986,7 +978,9 @@ def main():
     print(f"  Listen       : {args.host}:{args.port}")
     print(f"{'='*60}\n")
 
-    initial_model = get_model(args.model, num_classes=num_classes)
+    initial_model = get_model(args.model, num_classes=num_classes, input_size=(args.image_size, args.image_size), adaptive_pool=args.adaptive_pool)
+    if args.strategy in ("fedbn", "fedbns", "proposed", "fedbn_scaffold", "bn_scaffold", "scaffold_fedbn") and not any(isinstance(m, torch.nn.modules.batchnorm._BatchNorm) for m in initial_model.modules()):
+        raise ValueError("FedBN/FedBNS requires baseline_bn (BatchNorm layers)")
     initial_params = ndarrays_to_parameters(get_parameters(initial_model))
 
     recorder = FLMetricsRecorder(
@@ -1060,6 +1054,9 @@ def main():
             num_classes=num_classes,
             recorder=recorder,
             model_name=args.model,
+            image_size=args.image_size,
+            adaptive_pool=args.adaptive_pool,
+            data_root=args.data_root,
         )
     elif args.strategy in fedbn_strategies:
         print("  [Server] Centralized server evaluation is disabled.\n"
@@ -1109,6 +1106,9 @@ def main():
         strategy_kwargs["model"] = initial_model
 
     strategy = get_strategy(args.strategy, **strategy_kwargs)
+    experiment_metrics = ExperimentMetrics(args.target_accuracy)
+    experiment_metrics.attach(strategy)
+    strategy.experiment_metrics = experiment_metrics
 
     print(f"[Server] Strategy created: {type(strategy).__name__}")
     print(f"[Server] Waiting for {args.min_clients} clients on {args.host}:{args.port} (Connect target: {server_ipv4}:{args.port})...\n")
@@ -1175,6 +1175,16 @@ def main():
         "run_name": run_name or timestamp,
         "strategy": args.strategy,
         "model": args.model,
+        "dataset": args.dataset,
+        "image_size": args.image_size,
+        "adaptive_pool": args.adaptive_pool,
+        "partition_mode": args.partition_mode,
+        "alpha": partition_alpha(args.partition_mode),
+        "partition_sha256": file_sha256(args.partition_path),
+        "hardware": hardware_metadata(),
+        "target_accuracy": args.target_accuracy,
+        "bn_policy": "client_local" if args.strategy in fedbn_strategies else "global",
+        "checkpoint_endpoint": "final_scheduled_round; best_model.pth is best-observed test, not validation selected",
         "optimizer": args.optimizer,
         "momentum": args.momentum,
         "seed": args.seed,
@@ -1205,7 +1215,7 @@ def main():
     best_pth_size = None
     best_params = strategy.get_best_parameters()
     if best_params is not None:
-        best_model = get_model(args.model, num_classes=num_classes)
+        best_model = get_model(args.model, num_classes=num_classes, input_size=(args.image_size, args.image_size), adaptive_pool=args.adaptive_pool)
         set_parameters(best_model, parameters_to_ndarrays(best_params))
         best_model_path = os.path.join(save_dir, "best_model.pth")
         torch.save(best_model.state_dict(), best_model_path)
@@ -1213,7 +1223,7 @@ def main():
         print(f"  Saved Best Model Checkpoint: {os.path.basename(best_model_path)} ({best_pth_size:.2f} KB)")
 
     if server.parameters is not None:
-        final_model = get_model(args.model, num_classes=num_classes)
+        final_model = get_model(args.model, num_classes=num_classes, input_size=(args.image_size, args.image_size), adaptive_pool=args.adaptive_pool)
         set_parameters(final_model, parameters_to_ndarrays(server.parameters))
         final_model_path = os.path.join(save_dir, "final_model.pth")
         torch.save(final_model.state_dict(), final_model_path)
@@ -1232,6 +1242,23 @@ def main():
     extra_metadata["model"] = args.model
     print("[Server] Generating and saving CSV metrics, comparison plots, and rich fl_results.json...")
     saved_artifacts = strategy.save_artifacts(save_dir=save_dir, extra_metadata=extra_metadata)
+    capstone_report = experiment_metrics.export(save_dir, extra_metadata)
+    result_path = Path(save_dir) / "fl_results.json"
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    payload["capstone_metrics"] = {k: v for k, v in capstone_report.items() if k not in ("rounds", "clients", "confusion_matrices")}
+    payload["artifacts"]["experiment_metrics_json"] = "experiment_metrics.json"
+    result_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    for filename in ("best_model.pth", "final_model.pth"):
+        if not (Path(save_dir) / filename).is_file():
+            continue
+        checkpoint_metadata = {
+            **extra_metadata, "num_classes": num_classes,
+            "complete_model": args.strategy not in fedbn_strategies,
+            "checkpoint_selection": "best_observed_test" if filename.startswith("best") else "final_round",
+            "checkpoint_round": summary.get("best_round") if filename.startswith("best") else (capstone_report.get("final_round") or {}).get("round"),
+            "normalization_mean": [0.5] * 3, "normalization_std": [0.5] * 3,
+        }
+        (Path(save_dir) / filename).with_suffix(".metadata.json").write_text(json.dumps(checkpoint_metadata, indent=2), encoding="utf-8")
 
     print(f"\n{'='*60}")
     print(f"  FedMedAI FL Artifacts Saved Successfully!")

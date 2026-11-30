@@ -22,12 +22,15 @@ class BaselineBN(nn.Module):
         input_size: Tuple[int, int] = (28, 28),
         padding: int = 0,
         include_fc_bn: bool = False,
+        adaptive_pool: bool = False,
     ):
         super().__init__()
         self.num_classes = num_classes
         self.in_channels = in_channels
         self.padding = padding
         self.include_fc_bn = include_fc_bn
+        self.adaptive_pool = adaptive_pool
+        self.spatial_pool = nn.AdaptiveAvgPool2d((4, 4)) if adaptive_pool else nn.Identity()
 
         # Conv Block 1
         self.conv1 = nn.Conv2d(in_channels, 32, kernel_size=5, padding=padding)
@@ -46,6 +49,7 @@ class BaselineBN(nn.Module):
             dummy = torch.zeros(1, in_channels, input_size[0], input_size[1])
             x = self.pool1(self.relu1(self.bn1(self.conv1(dummy))))
             x = self.pool2(self.relu2(self.bn2(self.conv2(x))))
+            x = self.spatial_pool(x)
             flattened_dim = x.view(1, -1).size(1)
 
         self.flattened_dim = flattened_dim
@@ -66,6 +70,7 @@ class BaselineBN(nn.Module):
         x = self.relu2(x)
         x = self.pool2(x)
 
+        x = self.spatial_pool(x)
         x = torch.flatten(x, start_dim=1)
         x = self.fc1(x)
         if self.include_fc_bn:

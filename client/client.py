@@ -46,11 +46,15 @@ from models import (
     get_model,
     set_seed,
     get_parameters,
+    get_bn_mask,
     set_parameters,
     set_parameters_fedbn,
     is_bn_key,
 )
 from datasets.medmnist_code import get_medmnist_datasets
+from client.evaluate import evaluate as evaluate_classifier
+from monitoring.classification import scalar_classification_metrics
+from utils.experiment_config import add_image_arguments
 from datasets.partition import load_partition, get_client_dataloader, get_partition_path
 from utils.path_utils import sanitize_run_name
 
@@ -566,10 +570,16 @@ class FedMedAIClient(fl.client.NumPyClient):
         fedsol_adaptive: bool = False,
         clip_grad_norm: Optional[float] = None,
         auto_resume: bool = True,
+        image_size: int = 28,
+        adaptive_pool: bool = False,
+        dataset_name: str = "bloodmnist",
     ):
         self.client_id = client_id
         self.model_name = model_name
         self.num_classes = num_classes
+        self.image_size = image_size
+        self.adaptive_pool = adaptive_pool
+        self.dataset_name = dataset_name
         self.train_loader = train_loader
         self.test_loader = test_loader
         self.local_epochs = local_epochs
@@ -632,7 +642,10 @@ class FedMedAIClient(fl.client.NumPyClient):
         self.device = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
         )
-        self.model = get_model(model_name, num_classes=num_classes).to(self.device)
+        self.model = get_model(model_name, num_classes=num_classes,
+                               input_size=(image_size, image_size), adaptive_pool=adaptive_pool).to(self.device)
+        if self.strategy in ("fedbn", "fedbns", "proposed", "fedbn_scaffold", "bn_scaffold", "scaffold_fedbn") and not any(get_bn_mask(self.model)):
+            raise ValueError("FedBN/FedBNS requires a CNN with BatchNorm; use baseline_bn")
 
         self.optimizer = _build_optimizer(
             self.optimizer_name,
@@ -803,6 +816,8 @@ class FedMedAIClient(fl.client.NumPyClient):
                 "client_id": int(self.client_id),
                 "model_name": str(self.model_name),
                 "num_classes": int(self.num_classes),
+                "image_size": self.image_size,
+                "adaptive_pool": self.adaptive_pool,
                 "strategy": _canonical_strategy_name(strategy or self.strategy),
                 "optimizer_name": str(self.optimizer_name),
                 "momentum": float(self.momentum),
@@ -857,6 +872,9 @@ class FedMedAIClient(fl.client.NumPyClient):
                 ckpt_strategy = _canonical_strategy_name(ckpt.get("strategy"))
                 ckpt_part = str(ckpt.get("partition_path", "") or "")
                 ckpt_round = int(ckpt.get("last_server_round", 0))
+                if ckpt.get("image_size", 28) != self.image_size or ckpt.get("adaptive_pool", False) != self.adaptive_pool:
+                    print(f"[Client {self.client_id}] Resume skipped: image size / pooling mismatch.")
+                    return False
 
                 if ckpt_cid != int(self.client_id):
                     print(f"[Client {self.client_id}] Resume skipped: client_id mismatch ({ckpt_cid} != {self.client_id}).")
@@ -1418,6 +1436,7 @@ class FedMedAIClient(fl.client.NumPyClient):
             "train_loss": float(metrics["train_loss"]),
             "train_accuracy": float(metrics["train_accuracy"]),
             "round_time": float(training_time),
+            "training_time": float(training_time),
             "epoch_time_avg": float(metrics["epoch_time_avg"]),
             "ping_ms": float(ping_ms) if ping_ms is not None else -1.0,
             "weight_size_kb": float(weight_size_kb),
@@ -1456,6 +1475,17 @@ class FedMedAIClient(fl.client.NumPyClient):
             if state_dict is None:
                 state_dict = {k: v.cpu().clone() for k, v in self.model.state_dict().items()}
             torch.save(state_dict, save_path)
+            metadata = {
+                "dataset": self.dataset_name, "model": self.model_name,
+                "image_size": self.image_size, "adaptive_pool": self.adaptive_pool,
+                "num_classes": self.num_classes, "client_id": self.client_id,
+                "strategy": self.strategy, "complete_model": True,
+                "bn_policy": "client_local" if self.strategy in ("fedbn", "fedbns", "proposed", "fedbn_scaffold", "bn_scaffold", "scaffold_fedbn") else "global",
+                "checkpoint_round": self.best_eval_round if filename == "best_model.pth" else (self.eval_history[-1]["server_round"] if self.eval_history else None),
+                "checkpoint_selection": "best_observed_test" if filename == "best_model.pth" else "final_round",
+                "normalization_mean": [0.5] * 3, "normalization_std": [0.5] * 3,
+            }
+            save_path.with_suffix(".metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
             pth_size = save_path.stat().st_size / 1024.0
             print(f"[Client {self.client_id}] Checkpoint Saved: {filename} ({pth_size:.1f} KB)")
             return save_path
@@ -1497,7 +1527,7 @@ class FedMedAIClient(fl.client.NumPyClient):
             # Evaluation metrics
             if self.eval_history:
                 ev_path = client_dir / f"client_{self.client_id}_eval_metrics.csv"
-                ev_cols = ["server_round", "eval_loss", "eval_accuracy"]
+                ev_cols = ["server_round", "eval_loss", "eval_accuracy", "precision_macro", "recall_macro", "f1_macro", "balanced_accuracy", "confusion_matrix_json"]
                 with open(ev_path, "w", newline="", encoding="utf-8") as f:
                     writer = csv.DictWriter(f, fieldnames=ev_cols, extrasaction="ignore")
                     writer.writeheader()
@@ -1691,23 +1721,10 @@ class FedMedAIClient(fl.client.NumPyClient):
         else:
             set_parameters(self.model, parameters)
 
-        self.model.eval()
-
-        criterion = nn.CrossEntropyLoss()
-        total_loss = 0.0
-        correct = 0
-        total = 0
-
-        with torch.no_grad():
-            for images, labels in self.test_loader:
-                images = images.to(self.device)
-                labels = labels.view(-1).long().to(self.device)
-                outputs = self.model(images)
-                loss = criterion(outputs, labels)
-                total_loss += loss.item() * images.size(0)
-                _, predicted = torch.max(outputs.data, 1)
-                total += labels.size(0)
-                correct += (predicted == labels).sum().item()
+        avg_loss, class_metrics = evaluate_classifier(self.model, self.test_loader, self.device, self.num_classes)
+        total = class_metrics["num_examples"]
+        classification_metrics = scalar_classification_metrics(class_metrics)
+        classification_metrics["confusion_matrix_json"] = json.dumps(class_metrics["confusion_matrix"])
 
         if total == 0:
             # A Dirichlet split can give a training client no local test images.
@@ -1721,8 +1738,7 @@ class FedMedAIClient(fl.client.NumPyClient):
                 "server_round": int(eval_round) if eval_round is not None else 0,
             }
 
-        avg_loss = total_loss / total
-        accuracy = correct / total
+        accuracy = class_metrics["accuracy"]
 
         # Track evaluation metrics history (deduplicated by round)
         resolved_round = int(eval_round) if eval_round is not None else (
@@ -1732,6 +1748,7 @@ class FedMedAIClient(fl.client.NumPyClient):
             "server_round": resolved_round,
             "eval_loss": float(avg_loss),
             "eval_accuracy": float(accuracy),
+            **classification_metrics,
         })
 
         if accuracy > self.best_eval_accuracy:
@@ -1756,6 +1773,7 @@ class FedMedAIClient(fl.client.NumPyClient):
         )
 
         return float(avg_loss), total, {
+            **classification_metrics,
             "accuracy": float(accuracy),
             "client_id": int(self.client_id),
             "server_round": int(resolved_round),
@@ -1822,6 +1840,7 @@ def main():
         default=None,
         help="Path to partition JSON. If None, auto-detect from data/partitions/",
     )
+    add_image_arguments(parser, yaml_cfg)
     parser.add_argument(
         "--dataset", type=str, default=yaml_cfg.get("dataset", "bloodmnist"), help=f"Dataset name (bloodmnist, pathmnist, organamnist, dermamnist) (default: {yaml_cfg.get('dataset', 'bloodmnist')})"
     )
@@ -2078,6 +2097,8 @@ def main():
         random_crop=args.random_crop,
         random_flip=args.random_flip,
         load_val=False,
+        image_size=args.image_size,
+        data_root=args.data_root,
     )
     print(f"[Client {args.client_id}] Augmentation: augment={args.augment}, crop={args.random_crop}, flip={args.random_flip}")
     client_indices = load_partition(partition_path, split="train")
@@ -2161,6 +2182,9 @@ def main():
         fedsol_adaptive=args.fedsol_adaptive,
         clip_grad_norm=args.clip_grad_norm,
         auto_resume=args.auto_resume,
+        image_size=args.image_size,
+        adaptive_pool=args.adaptive_pool,
+        dataset_name=args.dataset,
     )
 
     print(f"[Client {args.client_id}] Connecting to {args.server_address}...")

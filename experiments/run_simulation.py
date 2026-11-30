@@ -41,6 +41,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from datasets.medmnist_code import get_medmnist_datasets
 from datasets.partition import (
+    iid_partition,
     dirichlet_partition,
     pathological_partition,
     practical_partition,
@@ -51,6 +52,7 @@ from datasets.partition import (
     get_partition_plot_path,
 )
 from utils.path_utils import sanitize_run_name
+from utils.experiment_config import add_image_arguments
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -221,6 +223,8 @@ def ensure_partition_exists(
     seed: int = 42,
     partition_dir: str = "data/partitions",
     local_test: bool = False,
+    image_size: int = 28,
+    data_root: str = None,
 ) -> Path:
     """Ensure partition JSON exists for (dataset_name, partition_mode, num_clients).
 
@@ -244,10 +248,12 @@ def ensure_partition_exists(
     else:
         print(f"\n[Partition] Missing partition: {part_file.name}. Generating automatically (local_test={local_test})...")
 
-    train_dataset, _, test_dataset, _ = get_medmnist_datasets(dataset_name=dataset_name, download=True)
+    train_dataset, _, test_dataset, _ = get_medmnist_datasets(dataset_name=dataset_name, download=True, load_val=False, image_size=image_size, data_root=data_root)
     target_test_dataset = test_dataset if local_test else None
     
-    if partition_mode == "pathological":
+    if partition_mode == "iid":
+        res = iid_partition(train_dataset, num_clients, seed, test_dataset=target_test_dataset)
+    elif partition_mode == "pathological":
         res = pathological_partition(train_dataset, num_clients, seed, test_dataset=target_test_dataset)
     elif partition_mode == "practical":
         res = practical_partition(train_dataset, num_clients, seed, test_dataset=target_test_dataset)
@@ -373,6 +379,10 @@ def run_single_experiment(
     clip_grad_norm: Optional[float] = None,
     fedsld_epsilon: float = 1e-6,
     fedsld_reduction: str = "mean",
+    image_size: int = 28,
+    adaptive_pool: bool = False,
+    data_root: str = None,
+    target_accuracy: float = 0.9,
 ) -> Dict[str, Any]:
     """Execute a single FL training run (1 Server + N Clients) as isolated subprocesses."""
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -428,6 +438,10 @@ def run_single_experiment(
         "--port", str(port),
         "--save_dir", str(run_dir),
     ]
+    server_cmd.extend(["--image_size", str(image_size), "--adaptive_pool" if adaptive_pool else "--no-adaptive_pool",
+                       "--partition_mode", partition_mode, "--target_accuracy", str(target_accuracy)])
+    if data_root is not None:
+        server_cmd.extend(["--data_root", str(data_root)])
     if fedsol_adaptive:
         server_cmd.append("--fedsol_adaptive")
     else:
@@ -550,6 +564,9 @@ def run_single_experiment(
                 "--fedsol_loss_type", str(fedsol_loss_type),
                 "--fedsol_temperature", str(fedsol_temperature),
             ]
+            client_cmd.extend(["--image_size", str(image_size), "--adaptive_pool" if adaptive_pool else "--no-adaptive_pool", "--no-auto_resume"])
+            if data_root is not None:
+                client_cmd.extend(["--data_root", str(data_root)])
             if fedsol_adaptive:
                 client_cmd.append("--fedsol_adaptive")
             else:
@@ -792,6 +809,11 @@ def run_single_experiment(
                 "run_dir": str(run_dir),
                 "rounds_history": rounds_history,
             }
+            capstone = fl_data.get("capstone_metrics", {})
+            run_metrics.update({"image_size": image_size, "adaptive_pool": adaptive_pool})
+            run_metrics.update({"final_" + k: v for k, v in (capstone.get("final_round") or {}).items()})
+            run_metrics.update(capstone.get("communication", {}))
+            run_metrics.update(capstone.get("convergence", {}))
             if local_test and run_metrics.get("bmcta") is not None:
                 bmcta_loss_str = f"BMCTA Loss: {run_metrics['bmcta_loss']:.4f} | " if run_metrics.get("bmcta_loss") is not None else ""
                 bmcta_str = f"BMCTA: {run_metrics['bmcta']*100:.2f}% (R{run_metrics.get('bmcta_round', 0)}) | {bmcta_loss_str}"
@@ -1190,6 +1212,8 @@ def generate_markdown_report(
 def main():
     parser = argparse.ArgumentParser(description="FedMedAI Automated Multi-Strategy & Multi-Partition Simulation")
     parser.add_argument("--config", type=str, default="configs/simulation.yaml")
+    add_image_arguments(parser, nullable=True)
+    parser.add_argument("--target_accuracy", type=float, default=None)
     parser.add_argument("--num_clients", type=int, default=None)
     parser.add_argument("--datasets", type=str, nargs="+", default=None, help="Datasets to benchmark (e.g. bloodmnist pathmnist organamnist dermamnist)")
     parser.add_argument("--partitions", type=str, nargs="+", default=None)
@@ -1242,6 +1266,10 @@ def main():
     args = parser.parse_args()
     cfg = load_yaml_config(args.config)
 
+    image_size = args.image_size if args.image_size is not None else cfg.get("image_size", 28)
+    adaptive_pool = args.adaptive_pool if args.adaptive_pool is not None else cfg.get("adaptive_pool", False)
+    data_root = args.data_root if args.data_root is not None else cfg.get("data_root")
+    target_accuracy = args.target_accuracy if args.target_accuracy is not None else cfg.get("target_accuracy", 0.9)
     num_clients = args.num_clients if args.num_clients is not None else cfg.get("num_clients", cfg.get("min_clients", 12))
 
     raw_datasets = args.datasets if args.datasets is not None else cfg.get("datasets", cfg.get("dataset", ["bloodmnist"]))
@@ -1375,7 +1403,9 @@ def main():
     partition_map: Dict[Tuple[str, str], Path] = {}
     for d in datasets:
         for p in partitions:
-            p_path = ensure_partition_exists(dataset_name=d, partition_mode=p, num_clients=num_clients, seed=seed, local_test=local_test)
+            p_path = ensure_partition_exists(dataset_name=d, partition_mode=p, num_clients=num_clients, seed=seed, local_test=local_test,
+                                             image_size=image_size, data_root=data_root,
+                                             partition_dir=cfg.get("partition_dir", "data/partitions"))
             partition_map[(d, p)] = p_path
 
     results_list: List[Dict[str, Any]] = []
@@ -1444,6 +1474,10 @@ def main():
                     num_workers=num_workers,
                     client_cpu_threads=client_cpu_threads,
                     client_module=client_module,
+                    image_size=image_size,
+                    adaptive_pool=adaptive_pool,
+                    data_root=data_root,
+                    target_accuracy=target_accuracy,
                 )
 
                 summary_row = {k: v for k, v in metrics.items() if k != "rounds_history"}

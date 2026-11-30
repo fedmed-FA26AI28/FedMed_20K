@@ -20,11 +20,14 @@ class BaselineCNN(nn.Module):
         in_channels: int = 3,
         input_size: Tuple[int, int] = (28, 28),
         padding: int = 0,
+        adaptive_pool: bool = False,
     ):
         super().__init__()
         self.num_classes = num_classes
         self.in_channels = in_channels
         self.padding = padding
+        self.adaptive_pool = adaptive_pool
+        self.spatial_pool = nn.AdaptiveAvgPool2d((4, 4)) if adaptive_pool else nn.Identity()
 
         # Classic 4-layer CNN without padding (valid conv):
         # 28x28 -> Conv1 (5x5, pad 0) -> 24x24 -> Pool1 (2x2) -> 12x12
@@ -44,6 +47,7 @@ class BaselineCNN(nn.Module):
             dummy = torch.zeros(1, in_channels, input_size[0], input_size[1])
             x = self.pool1(self.relu1(self.conv1(dummy)))
             x = self.pool2(self.relu2(self.conv2(x)))
+            x = self.spatial_pool(x)
             flattened_dim = x.view(1, -1).size(1)
 
         self.flattened_dim = flattened_dim
@@ -60,6 +64,7 @@ class BaselineCNN(nn.Module):
         x = self.relu2(x)
         x = self.pool2(x)
 
+        x = self.spatial_pool(x)
         x = torch.flatten(x, start_dim=1)
         x = self.fc1(x)
         x = self.relu3(x)

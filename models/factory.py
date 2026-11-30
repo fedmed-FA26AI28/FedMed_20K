@@ -34,6 +34,7 @@ def get_model(
     num_classes: int = 8,
     in_channels: int = 3,
     input_size: Tuple[int, int] = (28, 28),
+    adaptive_pool: bool = False,
 ) -> nn.Module:
     """Factory function to instantiate models by name.
     
@@ -47,12 +48,14 @@ def get_model(
             num_classes=num_classes,
             in_channels=in_channels,
             input_size=input_size,
+            adaptive_pool=adaptive_pool,
         )
     elif key in ("baseline", "paper", "classic", "classic_cnn", "baseline_cnn"):
         return BaselineCNN(
             num_classes=num_classes,
             in_channels=in_channels,
             input_size=input_size,
+            adaptive_pool=adaptive_pool,
         )
     else:
         raise ValueError(

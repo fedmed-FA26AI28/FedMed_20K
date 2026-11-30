@@ -16,12 +16,15 @@ if sys.platform.startswith("win"):
 import torch
 import psutil
 import torch.optim as optim
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
 import numpy as np
 
 from models import get_model, set_seed, count_parameters
 from datasets.medmnist_code import get_medmnist_datasets, get_medmnist_dataloaders
+from utils.experiment_config import add_image_arguments, hardware_metadata
 from client.train import train
 from client.evaluate import evaluate 
 from utils.path_utils import sanitize_run_name 
@@ -217,8 +220,8 @@ def plot_summary_card(
     bta_suffix = f"  @ E{bta_ep}" if bta_ep is not None else ""
 
     rows.extend([
-        ('Best Test Acc (BTA)', f"{bta:.4f}  ({bta*100:.2f}%){bta_suffix}"),
-        ('Best Test Loss (at BTA)', f"{bta_loss:.4f}" if bta_loss is not None else "N/A"),
+        ('Best Test Acc (BTA)' if 'bta' in train_metrics else 'Test Acc (validation selected)', f"{bta:.4f}  ({bta*100:.2f}%){bta_suffix}"),
+        ('Test Loss (at BTA)' if 'bta' in train_metrics else 'Test Loss (validation selected)', f"{bta_loss:.4f}" if bta_loss is not None else "N/A"),
         ('Final Test Acc (TA)', f"{ta:.4f}  ({ta*100:.2f}%)"),
         ('Final Test Loss', f"{ta_loss:.4f}" if ta_loss is not None else "N/A"),
         ('Precision (macro)', f"{eval_metrics['precision']:.4f}"),
@@ -311,7 +314,14 @@ def run_centralized(
     random_flip: bool = True,
     name: str = None,
     save_dir: str = None,
+    image_size: int = 28,
+    adaptive_pool: bool = False,
+    data_root: str = None,
+    track_test_each_epoch: bool = False,
+    target_accuracy: float = 0.9,
 ):
+    if not 0 <= target_accuracy <= 1:
+        raise ValueError("target_accuracy must be a fraction in [0, 1]")
     set_seed(seed)
     opt_name = str(optimizer_name).lower().strip()
     wd = float(weight_decay) if weight_decay is not None else 0.0
@@ -341,20 +351,16 @@ def run_centralized(
 
     # Load dataset
     print(f"Loading {dataset_name} dataset...")
-    train_data, val_data, test_data, num_classes = get_medmnist_datasets(
-        dataset_name=dataset_name,
-        download=True,
-        augment=augment,
-        random_crop=random_crop,
-        random_flip=random_flip,
-    )
     train_loader, val_loader, test_loader, num_classes = get_medmnist_dataloaders(
         dataset_name=dataset_name,
         batch_size=batch_size,
         augment=augment,
         random_crop=random_crop,
         random_flip=random_flip,
+        image_size=image_size,
+        data_root=data_root,
     )
+    train_data, val_data, test_data = train_loader.dataset, val_loader.dataset, test_loader.dataset
     print(f"Number of training samples: {len(train_data)}")
     print(f"Number of validation samples: {len(val_data)}")
     print(f"Number of test samples: {len(test_data)}")
@@ -362,7 +368,7 @@ def run_centralized(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    model = get_model(model_name, num_classes=num_classes).to(device)
+    model = get_model(model_name, num_classes=num_classes, input_size=(image_size, image_size), adaptive_pool=adaptive_pool).to(device)
     if opt_name == "sgd":
         optimizer = optim.SGD(model.parameters(), lr=learning_rate, momentum=momentum, weight_decay=wd)
     elif opt_name == "adamw":
@@ -380,7 +386,7 @@ def run_centralized(
         epochs,
         device,
         val_loader=val_loader,
-        test_loader=test_loader,
+        test_loader=test_loader if track_test_each_epoch else None,
         lr_patience=lr_patience,
         lr_factor=lr_factor,
         min_lr=min_lr,
@@ -420,9 +426,9 @@ def run_centralized(
     ta_val = float(final_eval_metrics["accuracy"])
     final_test_loss_val = float(final_loss)
 
-    eval_metrics["bta"] = bta_val
-    eval_metrics["bta_epoch"] = bta_epoch_val
-    eval_metrics["bta_loss"] = bta_loss_val
+    eval_metrics["bta"] = bta_val if track_test_each_epoch else None
+    eval_metrics["bta_epoch"] = bta_epoch_val if track_test_each_epoch else None
+    eval_metrics["bta_loss"] = bta_loss_val if track_test_each_epoch else None
     eval_metrics["ta"] = ta_val
     eval_metrics["final_test_loss"] = final_test_loss_val
 
@@ -430,7 +436,7 @@ def run_centralized(
     print(f"\n{'='*55}")
     print(f"  FINAL RESULTS ON TEST SET")
     print(f"{'='*55}")
-    print(f"  Best Test Acc (BTA) : {bta_val:.4f} ({bta_val * 100:.2f}%) @ Epoch {bta_epoch_val}")
+    print(f"  {'Best observed test (BTA)' if track_test_each_epoch else 'Validation-selected test'} : {bta_val:.4f} ({bta_val * 100:.2f}%) @ Epoch {bta_epoch_val}")
     print(f"  Best Test Loss      : {bta_loss_val:.4f}")
     print(f"  Final Test Acc (TA) : {ta_val:.4f} ({ta_val * 100:.2f}%)")
     print(f"  Final Test Loss     : {final_test_loss_val:.4f}")
@@ -466,7 +472,21 @@ def run_centralized(
         final_eval_metrics=final_eval_metrics,
     )
 
+    history = training_metrics["history"]
+    target_epoch = next((i for i, accuracy in enumerate(history.get("test_accuracy", [])) if accuracy >= target_accuracy), None)
     results = {
+        "dataset": dataset_name,
+        "image_size": image_size,
+        "adaptive_pool": adaptive_pool,
+        "hardware": hardware_metadata(),
+        "checkpoint_selection": {"best_model": "validation", "final_model": "final_epoch"},
+        "final_model_metrics": final_eval_metrics,
+        "communication": {"total_parameter_payload_bytes": 0, "communication_rounds": 0},
+        "convergence": {"target_accuracy": target_accuracy, "evaluation_split": "test",
+                        "interpretation": "Descriptive fixed-budget trajectory; validation selects best checkpoint",
+                        "target_reached": target_epoch is not None if track_test_each_epoch else None,
+                        "epochs_to_target": target_epoch + 1 if target_epoch is not None else None,
+                        "seconds_to_target": history["elapsed_seconds"][target_epoch] if target_epoch is not None else None},
         "run_name": run_name or timestamp,
         "config_source": config_source,
         "model": model_name,
@@ -503,10 +523,10 @@ def run_centralized(
         "training_summary": {
             "total_epochs_run": total_epochs_run,
             "best_epoch": training_metrics.get("best_epoch"),
-            "best_test_accuracy": bta_val,
-            "bta": bta_val,
-            "bta_epoch": bta_epoch_val,
-            "bta_loss": bta_loss_val,
+            "best_test_accuracy": bta_val if track_test_each_epoch else None,
+            "bta": bta_val if track_test_each_epoch else None,
+            "bta_epoch": bta_epoch_val if track_test_each_epoch else None,
+            "bta_loss": bta_loss_val if track_test_each_epoch else None,
             "best_test_loss": training_metrics.get("best_test_loss"),
             "final_test_accuracy": ta_val,
             "ta": ta_val,
@@ -526,6 +546,13 @@ def run_centralized(
 
     with open(os.path.join(save_dir, "centralized_results.json"), "w", encoding="utf-8") as f:
         json.dump(results, f, indent=4, ensure_ascii=False)
+    for filename in ("best_model.pth", "final_model.pth"):
+        metadata = {"dataset": dataset_name, "model": model_name, "num_classes": num_classes,
+                    "image_size": image_size, "adaptive_pool": adaptive_pool, "complete_model": True,
+                    "bn_policy": "centralized", "checkpoint_selection": "validation" if filename.startswith("best") else "final_epoch",
+                    "normalization_mean": [0.5] * 3, "normalization_std": [0.5] * 3}
+        from pathlib import Path
+        (Path(save_dir) / filename).with_suffix(".metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
     print(f"Results saved to: {save_dir}")
 
@@ -572,6 +599,10 @@ def parse_args():
     )
     parser.add_argument("--name", "-n", type=str, default=default_name,
                         help=f"Designated run name for output directory (default: {default_name or 'timestamp'}).")
+    add_image_arguments(parser, {**yaml_cfg, **cen_cfg})
+    parser.add_argument("--target_accuracy", type=float, default=yaml_cfg.get("target_accuracy", 0.9))
+    parser.add_argument("--track_test_each_epoch", action=argparse.BooleanOptionalAction, default=False,
+                        help="Legacy descriptive BTA tracking; validation still selects the checkpoint")
     parser.add_argument("--output_dir", "--save_dir", dest="save_dir", type=str, default=None,
                         help="Explicit directory path to save centralized artifacts (overrides default results/centralized/<name>).")
     parser.add_argument("--dataset", type=str, default=default_dataset,
@@ -638,4 +669,9 @@ if __name__ == "__main__":
         random_flip=args.random_flip,
         name=args.name,
         save_dir=args.save_dir,
+        image_size=args.image_size,
+        adaptive_pool=args.adaptive_pool,
+        data_root=args.data_root,
+        track_test_each_epoch=args.track_test_each_epoch,
+        target_accuracy=args.target_accuracy,
     )

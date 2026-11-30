@@ -15,6 +15,8 @@ def get_medmnist_datasets(
     crop_padding: int = 2,
     mmap_mode: str = "r",
     load_val: bool = True,
+    image_size: int = 28,
+    data_root: str = None,
 ):
     """Load and return MedMNIST dataset splits.
 
@@ -25,12 +27,17 @@ def get_medmnist_datasets(
         random_crop (bool): Apply RandomCrop with reflection padding to train set (default: True).
         random_flip (bool): Apply RandomHorizontalFlip to train set (default: True).
         crop_padding (int): Padding size for RandomCrop (default: 2 for 28x28 images).
-        mmap_mode (str): Memory map mode ('r' for shared OS page cache, None for in-memory copy).
+        mmap_mode (str): Forwarded to MedMNIST. NPZ members still occupy RAM;
+            this does not guarantee shared or memory-mapped image arrays.
         load_val (bool): Whether to instantiate validation split (set False to conserve memory in clients).
+        image_size (int): Native MedMNIST variant: 28, 64, 128 or 224.
+        data_root (str): Archive/cache directory; defaults to MedMNIST's home directory.
 
     Returns:
         tuple: (train_dataset, val_dataset, test_dataset, num_classes)
     """
+    if image_size not in (28, 64, 128, 224):
+        raise ValueError("image_size must be one of 28, 64, 128, 224")
     data_flag = dataset_name.lower()
     if data_flag not in INFO:
         raise ValueError(f"Dataset {data_flag} not found in MedMNIST INFO.")
@@ -44,9 +51,10 @@ def get_medmnist_datasets(
     DataClass = getattr(_medmnist, info['python_class'])
 
     # 1. Validation & Test transform: strictly deterministic (no augmentation)
-    val_test_list = [transforms.ToTensor()]
+    val_test_list = []
     if n_channels == 1:
-        val_test_list.append(transforms.Lambda(lambda x: x.repeat(3, 1, 1)))
+        val_test_list.append(transforms.Grayscale(num_output_channels=3))
+    val_test_list.append(transforms.ToTensor())
     val_test_list.append(transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]))
     val_test_transform = transforms.Compose(val_test_list)
 
@@ -54,19 +62,33 @@ def get_medmnist_datasets(
     train_list = []
     if augment:
         if random_crop:
-            train_list.append(transforms.RandomCrop(28, padding=crop_padding, padding_mode='reflect'))
+            train_list.append(transforms.RandomCrop(image_size, padding=crop_padding, padding_mode='reflect'))
         if random_flip:
             train_list.append(transforms.RandomHorizontalFlip(p=0.5))
             
-    train_list.append(transforms.ToTensor())
     if n_channels == 1:
-        train_list.append(transforms.Lambda(lambda x: x.repeat(3, 1, 1)))
+        train_list.append(transforms.Grayscale(num_output_channels=3))
+    train_list.append(transforms.ToTensor())
     train_list.append(transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]))
     train_transform = transforms.Compose(train_list)
 
-    train_dataset = DataClass(split='train', transform=train_transform, download=download, mmap_mode=mmap_mode)
-    val_dataset = DataClass(split='val', transform=val_test_transform, download=download, mmap_mode=mmap_mode) if load_val else None
-    test_dataset = DataClass(split='test', transform=val_test_transform, download=download, mmap_mode=mmap_mode)
+    if image_size >= 128:
+        from pathlib import Path
+        from datasets.native_cache import NativeMedMNIST, prepare_native_cache
+        cache = prepare_native_cache(data_flag, image_size, data_root or Path.home() / ".medmnist", download)
+        train_dataset = NativeMedMNIST(cache, "train", train_transform, image_size)
+        val_dataset = NativeMedMNIST(cache, "val", val_test_transform, image_size) if load_val else None
+        test_dataset = NativeMedMNIST(cache, "test", val_test_transform, image_size)
+        return train_dataset, val_dataset, test_dataset, num_classes
+
+    dataset_kwargs = dict(download=download, mmap_mode=mmap_mode, size=image_size)
+    if data_root is not None:
+        from pathlib import Path
+        Path(data_root).mkdir(parents=True, exist_ok=True)
+        dataset_kwargs["root"] = str(data_root)
+    train_dataset = DataClass(split='train', transform=train_transform, **dataset_kwargs)
+    val_dataset = DataClass(split='val', transform=val_test_transform, **dataset_kwargs) if load_val else None
+    test_dataset = DataClass(split='test', transform=val_test_transform, **dataset_kwargs)
 
     return train_dataset, val_dataset, test_dataset, num_classes
 
@@ -80,6 +102,8 @@ def get_medmnist_dataloaders(
     random_crop: bool = True,
     random_flip: bool = True,
     crop_padding: int = 2,
+    image_size: int = 28,
+    data_root: str = None,
 ):
     """Return PyTorch DataLoaders for centralized baseline training."""
     if num_workers is None:
@@ -92,6 +116,8 @@ def get_medmnist_dataloaders(
         random_crop=random_crop,
         random_flip=random_flip,
         crop_padding=crop_padding,
+        image_size=image_size,
+        data_root=data_root,
     )
     train_loader = DataLoader(dataset=train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers)
     val_loader = DataLoader(dataset=val_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)

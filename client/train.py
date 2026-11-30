@@ -82,6 +82,8 @@ def train(
         "loss": [],
         "accuracy": [],
         "lr": [],
+        "epoch_time_seconds": [],
+        "elapsed_seconds": [],
     }
     if val_loader is not None:
         history["val_loss"] = []
@@ -92,6 +94,7 @@ def train(
 
     total = 0
     for epoch in range(epochs):
+        epoch_start = time.perf_counter()
         model.train()
         running_loss = 0.0
         correct = 0
@@ -162,6 +165,8 @@ def train(
             )
 
         print(print_str)
+        history["epoch_time_seconds"].append(time.perf_counter() - epoch_start)
+        history["elapsed_seconds"].append(time.time() - start_time)
 
         # Step plateau scheduler when enabled (lr_patience > 0)
         if scheduler is not None:
@@ -174,13 +179,13 @@ def train(
 
         # Track best checkpoint & optional early stopping
         monitored = None
-        if test_loader is not None:
-            monitored = test_epoch_accuracy if metric_mode == "accuracy" else test_epoch_loss
-        elif val_loader is not None:
+        if val_loader is not None:
             monitored = val_epoch_accuracy if metric_mode == "accuracy" else val_epoch_loss
+        elif test_loader is not None:
+            monitored = test_epoch_accuracy if metric_mode == "accuracy" else test_epoch_loss
 
         if monitored is not None:
-            if test_loader is not None and metric_mode == "accuracy" and best_test_weights is not None:
+            if val_loader is None and test_loader is not None and metric_mode == "accuracy" and best_test_weights is not None:
                 best_weights = best_test_weights
                 best_epoch = best_test_epoch
             else:

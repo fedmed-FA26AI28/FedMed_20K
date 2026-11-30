@@ -165,6 +165,10 @@ class FLMetricsRecorder:
         if model_name is not None:
             self.model_name = str(model_name)
         if model is not None:
+            from models.utils import is_bn_key
+            trainable_keys = {name for name, param in model.named_parameters() if param.requires_grad}
+            self.parameter_metric_mask = [name in trainable_keys and not is_bn_key(model, name)
+                                          for name in model.state_dict()]
             try:
                 self.total_parameters = sum(p.numel() for p in model.parameters())
                 self.trainable_parameters = sum(
@@ -513,12 +517,22 @@ class FLMetricsRecorder:
         aggregated_parameters: Any,
         results: List[Tuple[Any, Any]],
     ):
-        """Compute and record global model parameter updates, layer norms, and client drift/divergence."""
+        """Record updates/drift over trainable non-BN weights when a model is registered.
+
+        Strip appended control deltas from SCAFFOLD/FedBNS model payloads.
+        """
         agg_ndarrays = _to_ndarrays(aggregated_parameters)
         if agg_ndarrays is None or len(agg_ndarrays) == 0:
             return
 
         prev_ndarrays = _to_ndarrays(previous_parameters)
+        model_layer_count = len(agg_ndarrays)
+        mask = getattr(self, "parameter_metric_mask", [True] * model_layer_count)
+        if len(mask) != model_layer_count:
+            mask = [True] * model_layer_count
+        agg_ndarrays = [arr for arr, include in zip(agg_ndarrays, mask) if include]
+        if prev_ndarrays is not None:
+            prev_ndarrays = [arr for arr, include in zip(prev_ndarrays, mask) if include]
         has_prev = prev_ndarrays is not None and len(prev_ndarrays) == len(agg_ndarrays)
 
         # 1. Global weight vector L2 norm
@@ -559,8 +573,10 @@ class FLMetricsRecorder:
             device_type = str(m.get("device_type") or get_device_type(cid))
 
             c_ndarrays = _to_ndarrays(getattr(fit_res, "parameters", None))
-            if c_ndarrays is None or len(c_ndarrays) != len(agg_ndarrays):
+            if c_ndarrays is None or len(c_ndarrays) not in (model_layer_count, 2 * model_layer_count):
                 continue
+            # SCAFFOLD/FedBNS append control deltas; those are not model weights.
+            c_ndarrays = [arr for arr, include in zip(c_ndarrays[:model_layer_count], mask) if include]
 
             c_norm = float(np.sqrt(sum(np.sum(np.square(w.astype(np.float64))) for w in c_ndarrays)))
 
