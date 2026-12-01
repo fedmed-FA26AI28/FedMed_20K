@@ -4,6 +4,9 @@ Native **BloodMNIST / OrganAMNIST at 128 and 224**, adaptive CNN pooling,
 capstone metrics, staged Kaggle runs, and site-aware checkpoint inference:
 see [the high-resolution experiment guide](docs/high_resolution_experiments.md).
 
+Track the mentor-review follow-up, experiment batches, required metrics and
+prediction demo in the [capstone checklist](docs/capstone_experiment_checklist.md).
+
 FedMedAI is a Federated Learning (FL) framework and desktop orchestration platform for medical image classification under severe non-IID data distributions (Practical, Pathological, and Dirichlet clinical partitions). It supports centralized upper-bound baselines, distributed physical multi-device execution across PC servers and NVIDIA Jetson edge nodes over LAN, automated multi-client simulation benchmarks, and a unified CustomTkinter live-monitoring dashboard.
 
 ---

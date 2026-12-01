@@ -1,0 +1,44 @@
+# E2 remainder after accepting E1 BloodMNIST-128, alpha 0.1, seeds 42/43/44.
+# Reuse E1 FedAvg/FedBNS results at alpha 0.1; this schedules 15 NEW jobs:
+# 3 centralized + (2 alphas x 2 FL methods x 3 seeds).
+# Existing campaign runner supports this focused configuration without code changes.
+model: baseline_bn
+adaptive_pool: true
+batch_size: 32
+rounds: 30
+local_epochs: 1
+learning_rate: 0.01
+optimizer: sgd
+control_aggregation: sample_weighted
+momentum: 0.0
+weight_decay: 0.0
+lr_mode: fixed
+client_lr_patience: 0
+early_stop_patience: 0
+local_test: true
+server_eval: false
+augment: false
+random_crop: false
+random_flip: false
+seed: 42
+num_clients: 4
+num_workers: 0
+client_cpu_threads: 1
+client_module: experiments.simulation_client
+save_client_metrics: true
+timeout_per_run: 0
+target_accuracy: 0.90
+data_root: data/medmnist
+centralized:
+  lr_patience: 0
+  early_stop_patience: 0
+
+stages:
+  core:
+    datasets: [bloodmnist]
+    image_sizes: [128]
+    seeds: [42, 43, 44]
+    client_counts: [4]
+    partitions: [dirichlet_0.3, dirichlet_1.0]
+    strategies: [fedavg, fedbns]
+    centralized: true

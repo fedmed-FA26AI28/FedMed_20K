@@ -7,8 +7,11 @@ without decoding the image arrays makes the OS page cache useful across clients.
 import json
 import os
 import shutil
+import time
 import zipfile
+from http.client import IncompleteRead, RemoteDisconnected
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 import numpy as np
 from filelock import FileLock
@@ -16,9 +19,36 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 
+def _download_archive(url, archive, md5, attempts=3):
+    """Retry transient transport errors; publish only a verified complete NPZ."""
+    from torchvision.datasets.utils import download_url
+
+    temporary = archive.with_name(archive.name + ".part")
+    for attempt in range(1, attempts + 1):
+        try:
+            download_url(url, str(archive.parent), filename=temporary.name, md5=md5)
+            # torchvision verifies the official MD5 before returning. A failed
+            # transfer must never look like a usable final archive next time.
+            os.replace(temporary, archive)
+            return
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead, RemoteDisconnected) as exc:
+            transient = not isinstance(exc, HTTPError) or exc.code in (408, 429, 500, 502, 503, 504)
+            if transient and attempt < attempts:
+                delay = 2 ** attempt
+                print(f"[Dataset] Download attempt {attempt}/{attempts} failed: {exc}. "
+                      f"Retrying in {delay}s...", flush=True)
+                time.sleep(delay)
+                continue
+            raise RuntimeError(
+                f"Could not download {archive.name}: {exc}. No training started. "
+                f"Reuse the official {archive.name} from an earlier session or a Kaggle input: "
+                f"place/link it at {archive}, or pass --data_root pointing to its writable data directory. "
+                "If downloading, check notebook internet access and retry later."
+            ) from exc
+
+
 def prepare_native_cache(dataset_name, size, root, download=True):
     from medmnist import INFO
-    from torchvision.datasets.utils import download_url
 
     root = Path(root).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -32,8 +62,7 @@ def prepare_native_cache(dataset_name, size, root, download=True):
             if not download:
                 raise FileNotFoundError(archive)
             info = INFO[dataset_name]
-            download_url(info[f"url{suffix}"], str(root), filename=archive.name,
-                         md5=info[f"MD5{suffix}"])
+            _download_archive(info[f"url{suffix}"], archive, info[f"MD5{suffix}"])
         identity = {"archive_size": archive.stat().st_size,
                     "archive_mtime_ns": archive.stat().st_mtime_ns,
                     "dataset": dataset_name, "image_size": size}

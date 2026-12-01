@@ -106,6 +106,72 @@ corrected seed-45 campaign once in another fresh directory if checking
 repeatability; expand seeds/datasets only after the diagnostic is understood.
 Do not select a new learning rate or checkpoint from held-out test accuracy.
 
+## Recovering a Kaggle dataset download timeout
+
+An HTTP 504 inside `prepare_native_cache`/`download_url` happens during dataset
+preparation, before training. The final `CalledProcessError` only propagates
+that download failure. High-resolution downloads now retry transient transport
+errors three times (2 and 4 seconds between attempts). Downloads go to `.part`
+and are renamed to the final NPZ only after torchvision verifies the official
+MD5, so an interrupted transfer is not mistaken for a complete archive.
+Retries do not guarantee availability of the remote host.
+
+First update the checkout, then run this **Python notebook cell**. It checks
+the usual previous-download location and attached Kaggle inputs for an official
+BloodMNIST 128 archive. An input archive is linked into a writable working
+directory; its extracted NPY cache is created there, not in the input mount.
+If no local archive is found, download uses the bounded retry behavior. A
+persistent failure stops before benchmark training; attach the official
+`bloodmnist_128.npz` as a Kaggle input or retry with internet access later.
+
+```python
+import os
+import subprocess
+import sys
+from pathlib import Path
+from medmnist import INFO
+from torchvision.datasets.utils import check_integrity
+
+project = Path("/kaggle/working/FedMed_20K")
+os.chdir(project)
+sys.path.insert(0, str(project))
+data = project / "data/medmnist"
+data.mkdir(parents=True, exist_ok=True)
+archive = data / "bloodmnist_128.npz"
+md5 = INFO["bloodmnist"]["MD5_128"]
+
+if archive.exists():
+    if not check_integrity(str(archive), md5):
+        raise RuntimeError(f"Existing {archive} fails the official MD5; preserve/replace it before retrying.")
+else:
+    candidates = [Path.home() / ".medmnist" / archive.name]
+    candidates.extend(Path("/kaggle/input").rglob(archive.name))
+    source = next((p for p in candidates if p.is_file() and check_integrity(str(p), md5)), None)
+    if source:
+        archive.symlink_to(source.resolve())
+        print("Reusing official archive:", source)
+
+from datasets.native_cache import prepare_native_cache
+prepare_native_cache("bloodmnist", 128, data, download=True)
+
+output = "results/high_resolution/diagnostic_seed45_weighted_v1"
+subprocess.run([
+    sys.executable, "-m", "experiments.run_high_resolution",
+    "--config", "configs/diagnostic_seed45.yaml", "--stage", "ablation",
+    "--output_dir", output, "--execute", "--resume",
+], check=True)
+subprocess.run([
+    sys.executable, "-m", "experiments.summarize_high_resolution", output,
+], check=True)
+```
+
+Use the versioned output directory above to preserve the old seed-45 results.
+`--resume` skips matching verified complete jobs; it does not resume a partially
+trained client or override a changed configuration. A previous attempt stopped
+at dataset download has no training to resume. If using an already-running
+notebook kernel after updating this code, restart it before this cell so Python
+does not reuse an older imported dataset-loader module.
+
 ## Offline verification
 
 ```bash
