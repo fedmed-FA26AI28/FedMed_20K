@@ -271,12 +271,39 @@ In evaluation mode, these BN layers use saved running statistics and a single
 image is supported. SCAFFOLD's control variates are training state, not an
 inference requirement. See [PyTorch BatchNorm2d](https://docs.pytorch.org/docs/stable/generated/torch.nn.BatchNorm2d.html).
 
-For a future UI, expose dataset and known hospital/site context and load that
-site's final complete checkpoint. Show the predicted class and scores. A new,
-unknown hospital has no trained local BN; evaluating a new-site adaptation or
-BN-calibration policy would be a separate experiment. Do not silently average
-BN or choose the site with the best test accuracy. This change provides the
-inference backend, while the graphical image-upload screen is future work.
+### Dashboard prediction
+
+On a local desktop, start `python run_dashboard.py` (or `run_dashboard.bat` on
+Windows) and select **Predict Image** in the sidebar. This screen does not need
+an active FL server or a new training run.
+
+The desktop Python installation needs working Tcl/Tk libraries as well as
+CustomTkinter. If startup reports `Cannot find a usable init.tcl`, repair that
+Python installation's Tcl/Tk support or use an environment with working Tk;
+installing `customtkinter` alone does not provide Tcl/Tk. The CLI prediction
+command above does not require Tk.
+
+1. Copy a completed checkpoint and its adjacent `.metadata.json` from Kaggle.
+   For FedBNS/FedBN, use a site's `final_model.pth`, saved after final evaluation.
+2. Select **Browse model**, then **Browse image** to choose an image from the
+   matching benchmark dataset. The page displays the dataset, resolution,
+   class count, checkpoint round and site context, with an image preview.
+3. Select **Predict image**. The dashboard uses CPU inference in the Python
+   environment selected in Settings, keeping the UI responsive. It shows the
+   predicted class and scores for every dataset class. These probabilities are
+   uncalibrated. Incomplete server checkpoints are rejected with an explanation.
+
+The computer hosting inference can be the server PC. For FedBNS, the deployed
+model still needs the selected site's BN state: call this **shared federated
+weights with site-specific normalization**. A client final checkpoint includes
+the shared classifier learned across clients; it is not a local-only baseline.
+Every dataset class has an output even when that class is absent from the site's
+training partition. Good accuracy on absent classes is possible but must be
+measured, preferably against a model trained only on that client's data.
+
+A new, unknown hospital has no trained local BN; evaluating a new-site
+adaptation or BN-calibration policy would be a separate experiment. Do not
+silently average BN or choose the site with the best test accuracy.
 
 ## Results and error analysis for the report
 
@@ -296,8 +323,13 @@ the completed real runs.
 
 ## Verification
 
+For the corrected SCAFFOLD/FedBNS sample-weighted control protocol and the
+matched seed-45 rerun, see [control_weighting_fix.md](control_weighting_fix.md).
+Keep corrected and historical control-aggregation results separate.
+
 ```bash
 python -m unittest discover -s tests -p test_high_resolution.py -v
+python -m unittest discover -s tests -p test_prediction.py -v
 python tests/rpc_smoke_high_resolution.py --output_dir results/synthetic_check
 ```
 

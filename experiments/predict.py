@@ -10,20 +10,19 @@ from PIL import Image
 from torchvision import transforms
 
 from models import get_model
+from utils.prediction_metadata import read_prediction_metadata
 
 
 def predict(checkpoint, image_path, device="cpu"):
     checkpoint = Path(checkpoint)
-    metadata_path = checkpoint.with_suffix(".metadata.json")
-    if not metadata_path.is_file():
-        raise ValueError(f"Missing {metadata_path.name}; use a checkpoint from the new experiment pipeline")
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    if not metadata.get("complete_model", False):
-        raise ValueError("This server checkpoint has shared weights but no trained site-specific BN. "
-                         "Use clients/client_<id>/final_model.pth from the same run; it contains final shared weights and that site's BN.")
+    metadata = read_prediction_metadata(checkpoint)
     dataset = metadata["dataset"]
     size = metadata["image_size"]
+    if dataset not in INFO:
+        raise ValueError(f"Unknown MedMNIST dataset in checkpoint: {dataset}")
     info = INFO[dataset]
+    if metadata["num_classes"] != len(info["label"]):
+        raise ValueError("Checkpoint class count does not match the dataset label map")
     model = get_model(metadata["model"], num_classes=metadata["num_classes"],
                       input_size=(size, size), adaptive_pool=metadata["adaptive_pool"])
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
@@ -40,6 +39,8 @@ def predict(checkpoint, image_path, device="cpu"):
     best = max(range(len(probabilities)), key=probabilities.__getitem__)
     labels = info["label"]
     return {"dataset": dataset, "image_size": size, "client_id": metadata.get("client_id"),
+            "strategy": metadata.get("strategy", metadata.get("bn_policy")),
+            "num_classes": metadata["num_classes"], "checkpoint_round": metadata.get("checkpoint_round"),
             "bn_policy": metadata["bn_policy"], "checkpoint_selection": metadata["checkpoint_selection"],
             "class_id": best, "label": labels[str(best)], "probability": probabilities[best],
             "scores": [{"class_id": i, "label": labels[str(i)], "probability": p} for i, p in enumerate(probabilities)],

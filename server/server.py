@@ -57,6 +57,7 @@ from flwr.server.server import evaluate_clients
 
 from models import get_model, set_seed, get_parameters, set_parameters
 from algorithms import get_strategy
+from algorithms.control_variates import CONTROL_AGGREGATIONS, load_client_train_examples
 from client.evaluate import evaluate as evaluate_classifier
 from monitoring.classification import aggregate_evaluation_metrics, scalar_classification_metrics
 from monitoring.experiment import ExperimentMetrics
@@ -619,6 +620,9 @@ def main():
     )
     add_image_arguments(parser, yaml_cfg)
     parser.add_argument("--target_accuracy", type=float, default=yaml_cfg.get("target_accuracy", 0.9))
+    parser.add_argument("--control_aggregation", choices=CONTROL_AGGREGATIONS,
+                        default=yaml_cfg.get("control_aggregation", "sample_weighted"),
+                        help="Control weighting for SCAFFOLD/FedBNS; legacy_uniform reproduces the old hybrid protocol")
     parser.add_argument(
         "--dataset",
         type=str,
@@ -628,6 +632,8 @@ def main():
     parser.add_argument("--partition_path", type=str,
                         default=yaml_cfg.get("partition_path"),
                         help="Training partition JSON required by FedSLD and FedSwitch")
+    parser.add_argument("--expected_partition_sha256", default=yaml_cfg.get("expected_partition_sha256"),
+                        help="Abort if the selected partition differs from this SHA256")
     parser.add_argument(
         "--partition_mode",
         type=str,
@@ -991,6 +997,8 @@ def main():
     )
 
     partition_path = getattr(args, "partition_path", None)
+    if args.expected_partition_sha256 and file_sha256(partition_path) != args.expected_partition_sha256:
+        raise ValueError("Partition SHA256 mismatch: use the archived diagnostic partition; no training started")
     if partition_path and os.path.exists(partition_path):
         try:
             with open(partition_path, "r", encoding="utf-8") as f:
@@ -1104,6 +1112,12 @@ def main():
     ):
         strategy_kwargs["num_total_clients"] = args.min_clients
         strategy_kwargs["model"] = initial_model
+        strategy_kwargs["control_aggregation"] = args.control_aggregation
+        if args.partition_path:
+            strategy_kwargs["client_train_examples"] = load_client_train_examples(args.partition_path)
+            # min_clients can be smaller than the federation under partial
+            # participation; the partition defines the population denominator.
+            strategy_kwargs["num_total_clients"] = len(strategy_kwargs["client_train_examples"])
 
     strategy = get_strategy(args.strategy, **strategy_kwargs)
     experiment_metrics = ExperimentMetrics(args.target_accuracy)
@@ -1111,6 +1125,8 @@ def main():
     strategy.experiment_metrics = experiment_metrics
 
     print(f"[Server] Strategy created: {type(strategy).__name__}")
+    if hasattr(strategy, "control_aggregation"):
+        print(f"[Server] Control aggregation: {strategy.control_aggregation.metadata()}")
     print(f"[Server] Waiting for {args.min_clients} clients on {args.host}:{args.port} (Connect target: {server_ipv4}:{args.port})...\n")
 
     # Instantiate custom server with early stopping halt capability and interruptible client manager

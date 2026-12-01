@@ -11,6 +11,8 @@ tackling two orthogonal dimensions of heterogeneity in federated medical imaging
    via Zero-Drift Masking.
 
 Aggregates non-BN layers via standard sample-weighted FedAvg.
+By default the controls use the same fixed population sample weights, without
+server-only clipping. 'legacy_uniform' retains the historical hybrid protocol.
 
 References:
     - Li et al., "FedBN: Federated Learning on Non-IID Features via Local Batch Normalization",
@@ -47,6 +49,7 @@ from models.utils import (
     get_var_buffer_mask,
 )
 from monitoring.metrics import FLMetricsRecorder
+from algorithms.control_variates import ControlAggregation, validate_control_payload
 
 
 def _fedbn_scaffold_aggregate(
@@ -57,6 +60,7 @@ def _fedbn_scaffold_aggregate(
     buffer_mask: List[bool],
     var_mask: List[bool],
     num_total_clients: int,
+    control_aggregation: Optional[ControlAggregation] = None,
 ) -> Tuple[List[np.ndarray], List[np.ndarray], Dict[str, float]]:
     """Aggregate model updates and control variates combining FedBN and SCAFFOLD.
 
@@ -68,6 +72,7 @@ def _fedbn_scaffold_aggregate(
         buffer_mask: Boolean mask indicating non-trainable buffers.
         var_mask: Boolean mask indicating variance tracking buffers (e.g. running_var).
         num_total_clients: Total clients N in the federation for scaling delta_c.
+        control_aggregation: ControlAggregation defining the population weights/mode.
 
     Returns:
         Tuple of:
@@ -76,11 +81,15 @@ def _fedbn_scaffold_aggregate(
             - stats dict (server_c_norm)
     """
     num_layers = len(global_parameters)
+    control_aggregation = control_aggregation or ControlAggregation(num_total_clients)
+    results = control_aggregation.order(results)
 
     # 0. Filter out corrupted or diverging client updates (NaN / Inf protection)
     valid_results = []
     for proxy, fit_res in results:
         arrays = parameters_to_ndarrays(fit_res.parameters)
+        if control_aggregation.mode == "sample_weighted":
+            validate_control_payload(arrays, global_parameters)
         if any(np.isnan(a).any() or np.isinf(a).any() for a in arrays):
             cid = fit_res.metrics.get("client_id", "unknown")
             log(WARNING, "[FedBNS] Discarding update from Client %s due to NaN/Inf values!", str(cid))
@@ -91,6 +100,7 @@ def _fedbn_scaffold_aggregate(
         log(WARNING, "[FedBNS] All client updates were invalid (NaN/Inf). Retaining global parameters.")
         return global_parameters, server_control_variate, {"server_c_norm": 0.0}
 
+    control_weights = control_aggregation.weights([(p, r) for p, r, _ in valid_results])
     total_examples = sum(fit_res.num_examples for _, fit_res, _ in valid_results)
     if total_examples == 0:
         return global_parameters, server_control_variate, {}
@@ -146,7 +156,6 @@ def _fedbn_scaffold_aggregate(
             new_params.append(new_layer)
 
     # 2. SCAFFOLD server control variate update (strictly for non-BN parameters)
-    n_clients = max(num_total_clients, len(valid_results))
     new_server_c: List[np.ndarray] = []
     for l_idx in range(num_layers):
         is_bn = l_idx < len(bn_mask) and bn_mask[l_idx]
@@ -156,17 +165,18 @@ def _fedbn_scaffold_aggregate(
             new_server_c.append(np.zeros_like(old_c, dtype=np.float64))
         else:
             sum_delta = sum(
-                np.asarray(c_dc[l_idx], dtype=np.float64)
-                for c_dc in client_delta_cs
+                p_i * np.asarray(c_dc[l_idx], dtype=np.float64)
+                for p_i, c_dc in zip(control_weights, client_delta_cs)
                 if not (np.isnan(c_dc[l_idx]).any() or np.isinf(c_dc[l_idx]).any())
             )
-            c_l_new = old_c + (1.0 / n_clients) * sum_delta
+            c_l_new = old_c + sum_delta
             if np.isnan(c_l_new).any() or np.isinf(c_l_new).any():
                 new_server_c.append(old_c)
             else:
-                # Clip extreme control variate norm to prevent runaway drift
+                # Server-only clipping breaks c=sum_i p_i c_i. Retain it only
+                # for the explicitly selected historical protocol.
                 c_norm_layer = float(np.linalg.norm(c_l_new))
-                if c_norm_layer > 5.0:
+                if control_aggregation.mode == "legacy_uniform" and c_norm_layer > 5.0:
                     c_l_new = c_l_new * (5.0 / c_norm_layer)
                 new_server_c.append(c_l_new)
 
@@ -174,6 +184,7 @@ def _fedbn_scaffold_aggregate(
 
     stats = {
         "server_c_norm": float(c_norm),
+        "control_population_weight_sum": float(sum(control_weights)),
     }
 
     return new_params, new_server_c, stats
@@ -190,6 +201,8 @@ class FedBNSStrategy(FedStrategyBase):
     Args:
         model: Required PyTorch model instance used for layer inspection and parameter shapes.
         num_total_clients: Total number of clients N in the federation for SCAFFOLD scaling.
+        control_aggregation: 'sample_weighted' (default) or 'legacy_uniform'.
+        client_train_examples: Fixed population training counts keyed by logical client ID.
         early_stop_patience: Number of rounds without improvement before stopping (0 to disable).
         early_stop_metric: Target metric to track ('accuracy' or 'loss').
         metrics_recorder: Optional FLMetricsRecorder instance.
@@ -202,6 +215,8 @@ class FedBNSStrategy(FedStrategyBase):
         *,
         model: Optional[nn.Module] = None,
         num_total_clients: Optional[int] = None,
+        control_aggregation: str = "sample_weighted",
+        client_train_examples: Optional[Dict[str, int]] = None,
         early_stop_patience: int = 10,
         early_stop_metric: str = "accuracy",
         metrics_recorder: Optional[FLMetricsRecorder] = None,
@@ -225,6 +240,9 @@ class FedBNSStrategy(FedStrategyBase):
         )
 
         self.num_total_clients = num_total_clients or self.min_fit_clients
+        self.control_aggregation = ControlAggregation(
+            self.num_total_clients, control_aggregation, client_train_examples
+        )
         self.bn_mask = get_bn_mask(model)
         self.buffer_mask = get_buffer_mask(model)
         self.var_mask = get_var_buffer_mask(model)
@@ -295,6 +313,7 @@ class FedBNSStrategy(FedStrategyBase):
             buffer_mask=self.buffer_mask,
             var_mask=self.var_mask,
             num_total_clients=self.num_total_clients,
+            control_aggregation=self.control_aggregation,
         )
         self.server_control_variate = new_server_c
 
@@ -310,6 +329,8 @@ class FedBNSStrategy(FedStrategyBase):
         metrics_aggregated["num_bn_layers_local"] = int(self.num_bn_layers)
         metrics_aggregated["num_non_bn_layers_aggregated"] = int(self.num_non_bn_layers)
         metrics_aggregated["server_c_norm"] = stats.get("server_c_norm", 0.0)
+        metrics_aggregated["control_aggregation"] = self.control_aggregation.mode
+        metrics_aggregated["control_population_weight_sum"] = stats.get("control_population_weight_sum", 0.0)
 
         metrics_aggregated = self._finalize_fit_aggregation(
             server_round=server_round,
@@ -354,6 +375,8 @@ class FedBNSStrategy(FedStrategyBase):
     def get_summary(self) -> Dict[str, Any]:
         """Return a dict summarising the entire FL run."""
         summary = super().get_summary()
+        summary.update(self.control_aggregation.metadata())
+        summary["server_control_clip_norm"] = 5.0 if self.control_aggregation.mode == "legacy_uniform" else None
         summary["num_bn_layers_local"] = self.num_bn_layers
         summary["num_non_bn_layers_aggregated"] = self.num_non_bn_layers
         summary["server_c_norm"] = float(
@@ -367,6 +390,8 @@ class FedBNSStrategy(FedStrategyBase):
         """Export CSVs, comparison plots, and rich fl_results.json."""
         if extra_metadata is None:
             extra_metadata = {}
+        extra_metadata.update(self.control_aggregation.metadata())
+        extra_metadata["server_control_clip_norm"] = 5.0 if self.control_aggregation.mode == "legacy_uniform" else None
         extra_metadata["num_bn_layers_local"] = self.num_bn_layers
         extra_metadata["num_non_bn_layers_aggregated"] = self.num_non_bn_layers
         extra_metadata["server_c_norm"] = float(

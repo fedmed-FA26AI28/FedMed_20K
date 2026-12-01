@@ -32,8 +32,13 @@ def summarize(root):
             continue
         report = json.loads(artifact.read_text(encoding="utf-8"))
         cfg = job["config"]
+        strategy = "centralized" if job["kind"] == "centralized" else cfg["strategies"][0]
+        control_aggregation = (report.get("metadata", {}).get("control_aggregation", "legacy_uniform")
+                               if strategy in ("scaffold", "fedbns") else "not_applicable")
         row = {"dataset": cfg["dataset"], "image_size": cfg["image_size"], "seed": cfg["seed"],
-               "strategy": "centralized" if job["kind"] == "centralized" else cfg["strategies"][0],
+               "strategy": strategy, "control_aggregation": control_aggregation,
+               "aggregation_protocol": report.get("metadata", {}).get("aggregation_protocol",
+                   "legacy_uniform_controls_v0" if strategy in ("scaffold", "fedbns") else "not_applicable"),
                "num_clients": None if job["kind"] == "centralized" else cfg["num_clients"],
                "partition": "pooled_train" if job["kind"] == "centralized" else cfg["partitions"][0],
                "artifact": str(artifact)}
@@ -56,13 +61,14 @@ def summarize(root):
                              for pred, count in enumerate(line) if true != pred and count), reverse=True)
         errors.extend({"dataset": row["dataset"], "image_size": row["image_size"], "seed": row["seed"],
                        "strategy": row["strategy"], "partition": row["partition"], "num_clients": row["num_clients"],
+                       "control_aggregation": control_aggregation, "aggregation_protocol": row["aggregation_protocol"],
                        "true_class": true, "predicted_class": pred, "count": count}
                       for count, true, pred in confusions[:10])
     write_csv(root / "capstone_summary.csv", rows)
     write_csv(root / "top_confusions.csv", errors)
     write_csv(root / "incomplete_runs.csv", missing)
     groups = defaultdict(list)
-    group_keys = ("dataset", "image_size", "strategy", "num_clients", "partition")
+    group_keys = ("dataset", "image_size", "strategy", "num_clients", "partition", "control_aggregation", "aggregation_protocol")
     for row in rows:
         groups[tuple(row[k] for k in group_keys)].append(row)
     summaries = []

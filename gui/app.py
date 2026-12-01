@@ -31,6 +31,7 @@ from gui.components.client_tab import ClientTab
 from gui.components.client_telemetry_table import ClientTelemetryTable
 from gui.components.analytics_tab import AnalyticsTab
 from gui.components.settings_tab import SettingsTab
+from gui.components.prediction_tab import PredictionTab
 from gui.components.plot_canvas import DualMetricPlotCanvas
 from gui.components.log_console import LiveLogConsole
 from gui.components.log_console_dialog import LiveLogConsoleDialog
@@ -185,6 +186,14 @@ class FLOrchestratorDashboard(ctk.CTk):
         )
         self.btn_nav_client.pack(fill="x", padx=12, pady=3)
 
+        self.btn_nav_predict = ctk.CTkButton(
+            self.sidebar, text="  Predict Image", height=38, anchor="w",
+            font=ctk.CTkFont(size=12, weight="bold"), fg_color="transparent",
+            hover_color=T.SURFACE, text_color=T.MUTED,
+            command=lambda: self._switch_view("predict"),
+        )
+        self.btn_nav_predict.pack(fill="x", padx=12, pady=3)
+
         self.btn_nav_analytics = ctk.CTkButton(
             self.sidebar,
             text="  Visualization",
@@ -328,6 +337,9 @@ class FLOrchestratorDashboard(ctk.CTk):
         self._build_client_workspace()
         self._build_analytics_workspace()
         self._build_settings_workspace()
+        self.workspace_predict = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
+        self.prediction_tab = PredictionTab(self.workspace_predict, get_python=lambda: self.active_venv)
+        self.prediction_tab.pack(fill="both", expand=True)
 
         # Bind reactive listeners to input fields for instant KPI updates
         self._bind_kpi_reactive_inputs()
@@ -625,6 +637,23 @@ class FLOrchestratorDashboard(ctk.CTk):
             cfg(self.kpi_card_4.lbl_title, text="LATEST LOSS")
             cfg(self.kpi_card_4.lbl_val, text="—" if last_loss is None else f"{last_loss:.4f}")
             cfg(self.kpi_card_4.lbl_sub, text=loss_sub)
+        elif mode == "predict":
+            cfg(self.btn_quick_stop, text="Stop Process", state="disabled")
+            metadata = self.prediction_tab.metadata or {}
+            result = self.prediction_tab.result or {}
+            cfg(self.kpi_card_1.lbl_title, text="CLASSIFICATION DATASET")
+            cfg(self.kpi_card_1.lbl_val, text=metadata.get("dataset", "—"))
+            cfg(self.kpi_card_1.lbl_sub, text="From selected checkpoint", wraplength=0)
+            cfg(self.kpi_card_2.lbl_title, text="INPUT RESOLUTION")
+            size = metadata.get("image_size")
+            cfg(self.kpi_card_2.lbl_val, text=f"{size} × {size}" if size else "—")
+            cfg(self.kpi_card_2.lbl_sub, text="Image preprocessing")
+            cfg(self.kpi_card_3.lbl_title, text="OUTPUT CLASSES")
+            cfg(self.kpi_card_3.lbl_val, text=str(metadata.get("num_classes", "—")))
+            cfg(self.kpi_card_3.lbl_sub, text="All dataset classes")
+            cfg(self.kpi_card_4.lbl_title, text="PREDICTED CLASS")
+            cfg(self.kpi_card_4.lbl_val, text=f"Class {result['class_id']}" if result else "—")
+            cfg(self.kpi_card_4.lbl_sub, text=f"Model score: {result['probability']:.1%}" if result else "Awaiting prediction")
         elif mode == "settings":
             cfg(self.btn_quick_stop, text="Stop Process", state="disabled")
             strat = self.server_ctrl.fields.get("strategy").get() if hasattr(self, "server_ctrl") else "fedbns"
@@ -771,13 +800,14 @@ class FLOrchestratorDashboard(ctk.CTk):
             "client": ("FL Client Node", "Client Node Setup & Data Partition Inspector"),
             "analytics": ("Visualization", "Stacked Convergence Curves & Dynamic Terminal"),
             "settings": ("Settings", "Federated Strategy & Hyperparameter Configuration"),
+            "predict": ("Predict Image", "Medical Image Classification"),
         }
         role, role_label = role_map.get(self.active_view, ("FL Platform", "Workspace"))
         self._cfg_if_changed(self.lbl_breadcrumb, text=f"FL Platform  ›  {role}  ›  {role_label}")
 
     def _switch_view(self, mode: str):
         self.active_view = mode
-        roles = ("server", "client", "analytics", "settings")
+        roles = ("server", "client", "predict", "analytics", "settings")
         for role in roles:
             selected = (role == mode)
             btn = getattr(self, f"btn_nav_{role}", None)
@@ -1340,6 +1370,8 @@ class FLOrchestratorDashboard(ctk.CTk):
         self.telemetry.stop()
         self.server_runner.stop()
         self.client_runner.stop()
+        if hasattr(self, "prediction_tab"):
+            self.prediction_tab.close()
         if hasattr(self, "live_console_dialog") and self.live_console_dialog is not None:
             try:
                 self.live_console_dialog.destroy()

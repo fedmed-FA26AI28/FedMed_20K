@@ -41,7 +41,7 @@ def verify_checkpoints(campaign):
             assert metadata["checkpoint_round"] == cfg["rounds"]
             local = torch.load(path, weights_only=True, map_location="cpu")
             for name, tensor in shared.items():
-                if cfg["strategies"][0] != "fedbns" or not is_bn_key(model, name):
+                if cfg["strategies"][0] not in ("fedbn", "fedbns") or not is_bn_key(model, name):
                     assert torch.equal(tensor, local[name]), name
             assert len(predict(path, example)["scores"]) == classes
 
@@ -51,6 +51,8 @@ def main():
     parser.add_argument("--output_dir", required=True, help="New directory under results/")
     parser.add_argument("--dataset", choices=["bloodmnist", "organamnist"], default="bloodmnist")
     parser.add_argument("--image_size", type=int, choices=[128, 224], default=128)
+    parser.add_argument("--strategies", nargs="+", choices=["fedavg", "fedbn", "scaffold", "fedbns"],
+                        default=["fedavg", "fedbns"])
     args = parser.parse_args()
     root = Path(args.output_dir).resolve()
     if root.exists():
@@ -70,6 +72,7 @@ def main():
     config["batch_size"] = 4
     config["stages"]["smoke"].update({"datasets": [args.dataset], "image_sizes": [args.image_size],
                                        "partitions": ["iid"], "client_counts": [2], "rounds": 2})
+    config["stages"]["smoke"]["strategies"] = args.strategies
     config_path = root / "synthetic_config.yaml"
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
     campaign = root / "campaign"
@@ -79,7 +82,7 @@ def main():
     jobs = json.loads((campaign / "manifest.json").read_text())
     assert all((Path(job["directory"]) / "completed.json").exists() for job in jobs)
     verify_checkpoints(campaign)
-    print("Synthetic centralized + FedAvg + FedBNS RPC smoke passed.")
+    print(f"Synthetic centralized + {', '.join(args.strategies)} RPC smoke passed.")
 
 
 if __name__ == "__main__":

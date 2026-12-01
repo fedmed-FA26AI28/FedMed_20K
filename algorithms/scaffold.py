@@ -7,6 +7,10 @@ Reference:
 SCAFFOLD uses control variates (variance reduction) to correct for "client drift"
 caused by non-IID data distributions across clients. The server maintains a global
 control variate c, and each client maintains a local control variate c_i.
+
+Default: sample-weighted adaptation with c=sum_i (n_i/sum_j n_j)c_i.
+This differs from the paper's uniformly weighted client objective. Select
+control_aggregation="legacy_uniform" only to reproduce the old hybrid baseline.
 """
 
 import time
@@ -33,6 +37,7 @@ from algorithms.base import (
 )
 from models.utils import get_parameters
 from monitoring.metrics import FLMetricsRecorder
+from algorithms.control_variates import ControlAggregation, validate_control_payload
 
 
 class SCAFFOLDStrategy(FedStrategyBase):
@@ -42,6 +47,9 @@ class SCAFFOLDStrategy(FedStrategyBase):
         model: Required PyTorch model instance to initialize control variates shape.
         num_total_clients: Total number of clients N in the federation (used to scale delta_c).
             Defaults to min_fit_clients.
+        control_aggregation: 'sample_weighted' (default) or 'legacy_uniform'.
+        client_train_examples: Fixed population training counts keyed by logical client ID.
+            If absent, counts are established by a full first round.
         early_stop_patience: Number of rounds without improvement before stopping (0 to disable).
         early_stop_metric: Target metric to track ('accuracy' or 'loss').
         metrics_recorder: Optional FLMetricsRecorder instance for logging and visualization.
@@ -54,6 +62,8 @@ class SCAFFOLDStrategy(FedStrategyBase):
         *,
         model: Optional[nn.Module] = None,
         num_total_clients: Optional[int] = None,
+        control_aggregation: str = "sample_weighted",
+        client_train_examples: Optional[Dict[str, int]] = None,
         early_stop_patience: int = 10,
         early_stop_metric: str = "accuracy",
         metrics_recorder: Optional[FLMetricsRecorder] = None,
@@ -78,6 +88,9 @@ class SCAFFOLDStrategy(FedStrategyBase):
         )
 
         self.num_total_clients = num_total_clients or self.min_fit_clients
+        self.control_aggregation = ControlAggregation(
+            self.num_total_clients, control_aggregation, client_train_examples
+        )
 
         # Initialize server control variates c matching model architecture
         initial_ndarrays = get_parameters(model)
@@ -127,6 +140,11 @@ class SCAFFOLDStrategy(FedStrategyBase):
         if not self.accept_failures and failures:
             return None, {}
 
+        if self._current_global_params is None:
+            return None, {}
+        results = self.control_aggregation.order(results)
+        control_weights = self.control_aggregation.weights(results)
+
         total_examples = sum(fit_res.num_examples for _, fit_res in results)
         if total_examples == 0:
             return None, {}
@@ -138,6 +156,8 @@ class SCAFFOLDStrategy(FedStrategyBase):
 
         for _, fit_res in results:
             arrays = parameters_to_ndarrays(fit_res.parameters)
+            if self.control_aggregation.mode == "sample_weighted":
+                validate_control_payload(arrays, self._current_global_params)
             if len(arrays) == 2 * self.num_layers:
                 y_i = arrays[: self.num_layers]
                 delta_c_i = arrays[self.num_layers :]
@@ -162,13 +182,14 @@ class SCAFFOLDStrategy(FedStrategyBase):
             for arr, g in zip(aggregated_model, self._current_global_params)
         ]
 
-        # 2. Update server control variate c_new = c + (1 / N) * sum(delta_c_i)
-        n_clients = max(self.num_total_clients, len(results))
-        for delta_c_i in client_delta_cs:
+        # 2. Preserve c = sum_i p_i c_i, using fixed population weights even
+        # when only a subset replies. Legacy mode explicitly retains 1/N.
+        for delta_c_i, p_i in zip(client_delta_cs, control_weights):
             for l_idx in range(self.num_layers):
-                self.server_control_variate[l_idx] = self.server_control_variate[l_idx] + (
-                    1.0 / n_clients
-                ) * np.asarray(delta_c_i[l_idx], dtype=np.float64)
+                self.server_control_variate[l_idx] = (
+                    self.server_control_variate[l_idx]
+                    + p_i * np.asarray(delta_c_i[l_idx], dtype=np.float64)
+                )
 
         # Compute norm of server control variates for telemetry
         c_norm = float(
@@ -185,6 +206,8 @@ class SCAFFOLDStrategy(FedStrategyBase):
             log(WARNING, "No fit_metrics_aggregation_fn provided")
 
         metrics_aggregated["server_c_norm"] = float(c_norm)
+        metrics_aggregated["control_aggregation"] = self.control_aggregation.mode
+        metrics_aggregated["control_population_weight_sum"] = float(sum(control_weights))
 
         metrics_aggregated = self._finalize_fit_aggregation(
             server_round=server_round,
@@ -208,6 +231,7 @@ class SCAFFOLDStrategy(FedStrategyBase):
     def get_summary(self) -> Dict[str, Any]:
         """Return a dict summarising the entire FL run."""
         summary = super().get_summary()
+        summary.update(self.control_aggregation.metadata())
         summary["server_c_norm"] = float(
             np.sqrt(sum(np.sum(arr ** 2) for arr in self.server_control_variate))
         )
@@ -219,6 +243,7 @@ class SCAFFOLDStrategy(FedStrategyBase):
         """Export CSVs, comparison plots, and rich fl_results.json."""
         if extra_metadata is None:
             extra_metadata = {}
+        extra_metadata.update(self.control_aggregation.metadata())
         extra_metadata["server_c_norm"] = float(
             np.sqrt(sum(np.sum(arr ** 2) for arr in self.server_control_variate))
         )

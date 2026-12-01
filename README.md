@@ -44,7 +44,8 @@ MedMNIST datasets are downloaded automatically on first run via `medmnist>=3.0.0
 
 ### Unified Desktop Dashboard
 
-- **4 Workspaces**: `FL Server Control`, `FL Client Node`, `Visualization`, and `Settings & Hyperparams`.
+- **5 Workspaces**: `FL Server Control`, `FL Client Node`, `Predict Image`, `Visualization`, and `Settings & Hyperparams`.
+- **Image Classification**: Load a complete checkpoint with its metadata, preview a benchmark image, and view scores for every class. FedBNS/FedBN models display the selected site's normalization context; inference runs on CPU without an active FL server.
 - **Live Operations & Telemetry**: Auto-detected LAN/VPN IP with one-click copy, port conflict cleaner, pre-flight server ping tester, local partition/class inspector, hardware profile overrides (`pc`, `jetson_orin`, `jetson_nano`), and live CPU/RAM/GPU/VRAM telemetry.
 - **UI & Plot Continuity**: High-DPI aware scaling, Light/Dark theme toggle, collapsible sidebar, pop-out `Live Console` with font scaling and server/client switcher, and seamless client plot history merging on mid-run reconnects.
 

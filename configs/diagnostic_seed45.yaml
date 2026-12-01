@@ -1,0 +1,39 @@
+# Controlled follow-up to the archived BloodMNIST seed-45 ablation.
+# A fresh output directory is required. See docs/control_weighting_fix.md.
+model: baseline_bn
+adaptive_pool: true
+control_aggregation: sample_weighted
+expected_partition_sha256: 3582cafe192e770109fbf07ecbeffb04ce831dc681e3be3fa1bff475c0bdb2f9
+batch_size: 32
+rounds: 30
+local_epochs: 1
+learning_rate: 0.01
+optimizer: sgd
+momentum: 0.0
+weight_decay: 0.0
+lr_mode: fixed
+client_lr_patience: 0
+early_stop_patience: 0
+local_test: true
+server_eval: false
+augment: false
+random_crop: false
+random_flip: false
+seed: 45
+num_clients: 4
+num_workers: 0
+client_cpu_threads: 1
+client_module: experiments.simulation_client
+save_client_metrics: true
+timeout_per_run: 0
+target_accuracy: 0.90
+data_root: data/medmnist
+stages:
+  ablation:
+    datasets: [bloodmnist]
+    image_sizes: [128]
+    seeds: [45]
+    client_counts: [4]
+    partitions: [dirichlet_0.1]
+    strategies: [fedavg, fedbn, scaffold, fedbns]
+    centralized: false

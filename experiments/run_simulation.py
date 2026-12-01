@@ -383,6 +383,7 @@ def run_single_experiment(
     adaptive_pool: bool = False,
     data_root: str = None,
     target_accuracy: float = 0.9,
+    control_aggregation: str = "sample_weighted",
 ) -> Dict[str, Any]:
     """Execute a single FL training run (1 Server + N Clients) as isolated subprocesses."""
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -440,6 +441,7 @@ def run_single_experiment(
     ]
     server_cmd.extend(["--image_size", str(image_size), "--adaptive_pool" if adaptive_pool else "--no-adaptive_pool",
                        "--partition_mode", partition_mode, "--target_accuracy", str(target_accuracy)])
+    server_cmd.extend(["--control_aggregation", control_aggregation])
     if data_root is not None:
         server_cmd.extend(["--data_root", str(data_root)])
     if fedsol_adaptive:
@@ -1478,6 +1480,7 @@ def main():
                     adaptive_pool=adaptive_pool,
                     data_root=data_root,
                     target_accuracy=target_accuracy,
+                    control_aggregation=cfg.get("control_aggregation", "sample_weighted"),
                 )
 
                 summary_row = {k: v for k, v in metrics.items() if k != "rounds_history"}

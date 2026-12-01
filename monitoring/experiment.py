@@ -76,6 +76,11 @@ class ExperimentMetrics:
                 "client_train_seconds_max": max(times) if times else None,
                 "fit_clients": len(results), "fit_failures": len(failures),
             }
+            # Keep the control diagnostic alongside the classification curve.
+            if value[1]:
+                for key in ("control_aggregation", "control_population_weight_sum", "server_c_norm"):
+                    if key in value[1]:
+                        self.fit_times[(server_round, "summary")][key] = value[1][key]
             return value
 
         strategy.aggregate_fit = aggregate_fit
