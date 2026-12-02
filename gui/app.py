@@ -30,6 +30,7 @@ from gui.components.server_tab import ServerTab
 from gui.components.client_tab import ClientTab
 from gui.components.client_telemetry_table import ClientTelemetryTable
 from gui.components.analytics_tab import AnalyticsTab
+from gui.components.inference_tab import InferenceTab
 from gui.components.settings_tab import SettingsTab
 from gui.components.plot_canvas import DualMetricPlotCanvas
 from gui.components.log_console import LiveLogConsole
@@ -198,6 +199,19 @@ class FLOrchestratorDashboard(ctk.CTk):
         )
         self.btn_nav_analytics.pack(fill="x", padx=12, pady=3)
 
+        self.btn_nav_inference = ctk.CTkButton(
+            self.sidebar,
+            text="  Model Inference",
+            height=38,
+            anchor="w",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color="transparent",
+            hover_color=T.SURFACE,
+            text_color=T.MUTED,
+            command=lambda: self._switch_view("inference"),
+        )
+        self.btn_nav_inference.pack(fill="x", padx=12, pady=3)
+
         self.btn_nav_settings = ctk.CTkButton(
             self.sidebar,
             text="  Settings & Hyperparams",
@@ -320,13 +334,14 @@ class FLOrchestratorDashboard(ctk.CTk):
         # 2B. 4-CARD KPI METRICS ROW
         self._build_kpi_row()
 
-        # 2C. WORKSPACES (Server, Client, Analytics, Settings)
+        # 2C. WORKSPACES (Server, Client, Analytics, Inference, Settings)
         self.workspace_body = ctk.CTkFrame(self.main_container, fg_color="transparent")
         self.workspace_body.pack(fill="both", expand=True, padx=16, pady=(0, 12))
 
         self._build_server_workspace()
         self._build_client_workspace()
         self._build_analytics_workspace()
+        self._build_inference_workspace()
         self._build_settings_workspace()
 
         # Bind reactive listeners to input fields for instant KPI updates
@@ -625,6 +640,28 @@ class FLOrchestratorDashboard(ctk.CTk):
             cfg(self.kpi_card_4.lbl_title, text="LATEST LOSS")
             cfg(self.kpi_card_4.lbl_val, text="—" if last_loss is None else f"{last_loss:.4f}")
             cfg(self.kpi_card_4.lbl_sub, text=loss_sub)
+        elif mode == "inference":
+            srv_run = self.server_runner.is_running()
+            clt_run = self.client_runner.is_running()
+            running = srv_run or clt_run
+            cfg(self.btn_quick_stop, text="Stop Process", state="normal" if running else "disabled")
+            wrap_w = getattr(self, "_kpi_sub_wraplength", 175)
+            summary = self.inference_tab.get_kpi_summary() if hasattr(self, "inference_tab") else {}
+            cfg(self.kpi_card_1.lbl_title, text="LOADED MODEL")
+            cfg(self.kpi_card_1.lbl_val, text=summary.get("model_val", "Not Loaded"))
+            cfg(self.kpi_card_1.lbl_sub, text=summary.get("model_sub", "Select checkpoint & load"), wraplength=wrap_w)
+
+            cfg(self.kpi_card_2.lbl_title, text="TARGET DATASET")
+            cfg(self.kpi_card_2.lbl_val, text=summary.get("dataset_val", "BLOODMNIST"))
+            cfg(self.kpi_card_2.lbl_sub, text=summary.get("dataset_sub", "Single Image / Val Set"), wraplength=wrap_w)
+
+            cfg(self.kpi_card_3.lbl_title, text=summary.get("acc_title", "OVERALL ACCURACY"))
+            cfg(self.kpi_card_3.lbl_val, text=summary.get("acc_val", "—"))
+            cfg(self.kpi_card_3.lbl_sub, text=summary.get("acc_sub", "Waiting for inference"), wraplength=wrap_w)
+
+            cfg(self.kpi_card_4.lbl_title, text=summary.get("metric_title", "MACRO F1 / LOSS"))
+            cfg(self.kpi_card_4.lbl_val, text=summary.get("metric_val", "—"))
+            cfg(self.kpi_card_4.lbl_sub, text=summary.get("metric_sub", "Waiting for results"), wraplength=wrap_w)
         elif mode == "settings":
             cfg(self.btn_quick_stop, text="Stop Process", state="disabled")
             strat = self.server_ctrl.fields.get("strategy").get() if hasattr(self, "server_ctrl") else "fedbns"
@@ -733,6 +770,14 @@ class FLOrchestratorDashboard(ctk.CTk):
         self.server_console = self.analytics_tab.console
         self.client_console = self.analytics_tab.console
 
+    def _build_inference_workspace(self):
+        self.workspace_inference = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
+        self.inference_tab = InferenceTab(
+            self.workspace_inference,
+            on_state_change=self._sync_kpi_display,
+        )
+        self.inference_tab.pack(fill="both", expand=True)
+
     def _build_settings_workspace(self):
         self.workspace_settings = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
         self.settings_tab = SettingsTab(
@@ -770,6 +815,7 @@ class FLOrchestratorDashboard(ctk.CTk):
             "server": ("FL Server", "FL Server Control & Client Connection Matrix"),
             "client": ("FL Client Node", "Client Node Setup & Data Partition Inspector"),
             "analytics": ("Visualization", "Stacked Convergence Curves & Dynamic Terminal"),
+            "inference": ("Model Inference", "Trained Model Prediction & Validation Set Evaluation"),
             "settings": ("Settings", "Federated Strategy & Hyperparameter Configuration"),
         }
         role, role_label = role_map.get(self.active_view, ("FL Platform", "Workspace"))
@@ -777,7 +823,7 @@ class FLOrchestratorDashboard(ctk.CTk):
 
     def _switch_view(self, mode: str):
         self.active_view = mode
-        roles = ("server", "client", "analytics", "settings")
+        roles = ("server", "client", "analytics", "inference", "settings")
         for role in roles:
             selected = (role == mode)
             btn = getattr(self, f"btn_nav_{role}", None)
@@ -815,6 +861,9 @@ class FLOrchestratorDashboard(ctk.CTk):
         if mode == "analytics" and hasattr(self, "analytics_tab"):
             self.analytics_tab.plot_canvas._refresh_plots()
             self.after_idle(self.analytics_tab.plot_canvas._sync_figure_to_host)
+        elif mode == "inference" and hasattr(self, "inference_tab"):
+            self.inference_tab.refresh_checkpoints()
+            self.after_idle(self.inference_tab.sync_canvas_layout)
 
         self._sync_kpi_display()
         self._on_workspace_tab_changed()
@@ -983,6 +1032,8 @@ class FLOrchestratorDashboard(ctk.CTk):
         def _process():
             if hasattr(self, "analytics_tab"):
                 self.analytics_tab.append_server_log(f"\n[SERVER TERMINATED] Process exited with code {code}.\n")
+            if hasattr(self, "inference_tab"):
+                self.inference_tab.refresh_checkpoints()
             self.server_ctrl.set_running_state(False)
             self._sync_kpi_display()
 
@@ -1101,6 +1152,8 @@ class FLOrchestratorDashboard(ctk.CTk):
         def _process():
             if hasattr(self, "analytics_tab"):
                 self.analytics_tab.append_client_log(f"\n[CLIENT TERMINATED] Process exited with code {code}.\n")
+            if hasattr(self, "inference_tab"):
+                self.inference_tab.refresh_checkpoints()
             self.client_ctrl.set_running_state(False)
             self._sync_kpi_display()
 
@@ -1340,6 +1393,8 @@ class FLOrchestratorDashboard(ctk.CTk):
         self.telemetry.stop()
         self.server_runner.stop()
         self.client_runner.stop()
+        if hasattr(self, "inference_tab"):
+            self.inference_tab.cancel_running()
         if hasattr(self, "live_console_dialog") and self.live_console_dialog is not None:
             try:
                 self.live_console_dialog.destroy()
