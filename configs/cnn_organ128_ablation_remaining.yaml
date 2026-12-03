@@ -1,0 +1,44 @@
+# Targeted follow-up after E2: complete the four-method OrganAMNIST ablation.
+# Reuse E2 FedAvg/FedBNS at alpha 0.1; add ONLY FedBN and weighted SCAFFOLD.
+# Six new jobs. Check each generated partition SHA256 against the accepted E2
+# archive before combining the methods; retain seeds 42/43/44 and unchanged settings.
+model: baseline_bn
+adaptive_pool: true
+batch_size: 32
+rounds: 30
+local_epochs: 1
+learning_rate: 0.01
+optimizer: sgd
+control_aggregation: sample_weighted
+momentum: 0.0
+weight_decay: 0.0
+lr_mode: fixed
+client_lr_patience: 0
+early_stop_patience: 0
+local_test: true
+server_eval: false
+augment: false
+random_crop: false
+random_flip: false
+seed: 42
+num_clients: 4
+num_workers: 0
+client_cpu_threads: 1
+client_module: experiments.simulation_client
+save_client_metrics: true
+timeout_per_run: 0
+target_accuracy: 0.90
+data_root: data/medmnist
+centralized:
+  lr_patience: 0
+  early_stop_patience: 0
+
+stages:
+  ablation:
+    datasets: [organamnist]
+    image_sizes: [128]
+    seeds: [42, 43, 44]
+    client_counts: [4]
+    partitions: [dirichlet_0.1]
+    strategies: [fedbn, scaffold]
+    centralized: false

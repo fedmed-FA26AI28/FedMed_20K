@@ -1,14 +1,15 @@
 # Capstone experiment and presentation checklist
 
-Updated 2 December 2026. Compute: Kaggle T4; Jetson work follows the main study.
+Updated 3 December 2026. Compute: Kaggle T4; Jetson work follows the main study.
 This is the tracking plan for the mentor feedback and the decisions made since
 that review: keep the adaptive-pooling CNN, evaluate native 128/224 images, add
 MobileNetV3 Small and a small ViT, and demonstrate classification.
 
-Check an experiment only after its required methods finish and its results pass
-the acceptance checks below. An unchecked item means **not yet accepted in this
-tracker**, not necessarily that no result file exists. Reuse a verified matching
-run instead of training it again. Add its result folder beside the checkbox.
+Check an experiment after its required methods finish and record its evidence
+level. Normally this requires the acceptance checks below. The Blood remainder
+is an explicit **CSV-only exception**: checked items record reported completion
+and checked summary values, not raw-artifact verification. An unchecked item is
+remaining work. Reuse matching completed results and record their source paths.
 
 Priority: **P0** = primary study; **P1** = requested extensions/demo; **P2** =
 additional evidence if time remains. One-seed extensions are exploratory.
@@ -18,6 +19,7 @@ additional evidence if time remains. One-seed extensions are exploratory.
 | Batch | Dataset(s) | Resolution | Methods | Initial seeds | Track below |
 | --- | --- | --- | --- | --- | --- |
 | E1 ablation | Blood | 128 | FedAvg, FedBN, SCAFFOLD, FedBNS | 42/43/44 | Section 3 |
+| E1O follow-up ablation | OrganA | 128 | Add FedBN/SCAFFOLD; reuse E2 FedAvg/FedBNS | 42/43/44 | Section 3 |
 | E2 main non-IID | Blood + OrganA | 128 | Centralized, FedAvg, FedBNS | 42/43/44 | Section 3 |
 | E3 local-only | Blood + OrganA | 128 | Four isolated clients versus E2 | 42 | Section 3 |
 | E4 resolution | Blood + OrganA | 224 | Centralized, FedAvg, FedBNS | 42 | Section 4 |
@@ -40,7 +42,14 @@ implementation before training. Blood and OrganA denote separate task federation
   [findings](../results/high_resolution/seed45_weight_fix_analysis/findings.md).
 - [x] CLI prediction and a dashboard **Predict Image** page exist for CNN.
 - [x] BloodMNIST-128, alpha 0.1, seeds 42/43/44 have accepted four-method results
-  under the corrected protocol; the remaining E2 settings are still open.
+  under the corrected protocol.
+- [x] OrganAMNIST-128 E2: all 21 raw runs verified (18 FL, three centralized).
+- [x] BloodMNIST E2 remainder: all 15 expected CSV rows received and analyzed.
+- [x] Record the Blood remainder as CSV-only: the user confirmed its raw artifacts
+  were lost when the combined-dataset session exceeded the 12-hour limit. Raw
+  verification is unavailable; repeating 15 jobs solely to recover files is not a priority.
+- [ ] Diagnose the Organ centralized seed-43 final collapse before treating the
+  centralized reference as reliable. Keep its completed original result visible.
 - [ ] MobileNetV3 Small is supported throughout training, export and prediction.
 - [ ] A small ViT is supported throughout training, export and prediction.
 - [ ] Desktop prediction has been rehearsed with the actual final artifacts.
@@ -53,6 +62,12 @@ E1 was accepted on 2 December: 12/12 complete runs. FedBNS final accuracy is
 84.79 +/- 2.04% versus FedAvg 83.35 +/- 5.96% (mean +/- sample SD, three seeds).
 FedBNS wins two of three paired seeds, with 2.33 times the payload and substantial
 late-round fluctuations. See the [audit and figures](../results/high_resolution/cnn_ablation_seeds42_44_analysis/findings.md).
+
+E2 review on 3 December: FedBNS accuracy gains on Organ are +12.00 / +3.59 /
++0.69 percentage points at alpha 0.1 / 0.3 / 1.0, with wins on all three seeds
+in each setting. Blood gains are +1.44 / -1.90 / -1.43 pp (last two summary-only).
+Organ centralized seed 43 ends at 23.64%, with a simultaneous validation collapse.
+See the [E2 audit and plots](../results/high_resolution/e2_cnn128_analysis/findings.md).
 
 ## 2. Freeze the protocol before bulk training — P0
 
@@ -108,6 +123,24 @@ comes from the export; the original manifest still contains Kaggle paths.
 This is 12 FL jobs as a standalone stage. Its six FedAvg/FedBNS jobs overlap E2:
 count them once in the final dataset. If reusing E1 in E2, retain the original paths.
 
+### E1O. OrganAMNIST follow-up ablation: 128, alpha 0.1 — P1
+
+Added after reviewing E2 on 3 December. The strong Organ result needs a matched
+ablation to distinguish local BN alone from the combined method's contribution.
+Keep the full E2 grid in the report and label this as a targeted follow-up.
+
+- [x] Reuse the six verified E2 Organ alpha-0.1 FedAvg/FedBNS runs.
+- [ ] E1O-42: add FedBN + sample-weighted SCAFFOLD; folder: __________
+- [ ] E1O-43: add FedBN + sample-weighted SCAFFOLD; folder: __________
+- [ ] E1O-44: add FedBN + sample-weighted SCAFFOLD; folder: __________
+- [ ] Verify actual partition hashes and initialization evidence against E2,
+  with unchanged settings and final-round endpoints, before combining methods.
+- [ ] Report whether FedBNS improves on FedBN, not only on FedAvg. If FedBN
+  accounts for the gain, state that limitation of the combined-method contribution.
+
+Only **six new jobs** are needed. Use the
+[focused Organ ablation config](../configs/cnn_organ128_ablation_remaining.yaml).
+
 ### E2. Non-IID study: CNN, 128, both datasets
 
 Each checkbox requires **FedAvg + FedBNS**. A centralized model is listed
@@ -125,34 +158,45 @@ separately because it has no client partition/alpha and is trained once per seed
 - [x] E2-B01-42 — reuse the verified FedAvg/FedBNS runs from accepted E1-42.
 - [x] E2-B01-43 — reuse the verified FedAvg/FedBNS runs from accepted E1-43.
 - [x] E2-B01-44 — reuse the verified FedAvg/FedBNS runs from accepted E1-44.
-- [ ] E2-B03-42; folder: __________
-- [ ] E2-B03-43; folder: __________
-- [ ] E2-B03-44; folder: __________
-- [ ] E2-B10-42; folder: __________
-- [ ] E2-B10-43; folder: __________
-- [ ] E2-B10-44; folder: __________
-- [ ] E2-O01-42; folder: __________
-- [ ] E2-O01-43; folder: __________
-- [ ] E2-O01-44; folder: __________
-- [ ] E2-O03-42; folder: __________
-- [ ] E2-O03-43; folder: __________
-- [ ] E2-O03-44; folder: __________
-- [ ] E2-O10-42; folder: __________
-- [ ] E2-O10-43; folder: __________
-- [ ] E2-O10-44; folder: __________
-- [ ] E2-C-B42 — centralized BloodMNIST; folder: __________
-- [ ] E2-C-B43 — centralized BloodMNIST; folder: __________
-- [ ] E2-C-B44 — centralized BloodMNIST; folder: __________
-- [ ] E2-C-O42 — centralized OrganAMNIST; folder: __________
-- [ ] E2-C-O43 — centralized OrganAMNIST; folder: __________
-- [ ] E2-C-O44 — centralized OrganAMNIST; folder: __________
+- [x] E2-B03-42 — reported complete; CSV-only, raw artifacts lost.
+- [x] E2-B03-43 — reported complete; CSV-only, raw artifacts lost.
+- [x] E2-B03-44 — reported complete; CSV-only, raw artifacts lost.
+- [x] E2-B10-42 — reported complete; CSV-only, raw artifacts lost.
+- [x] E2-B10-43 — reported complete; CSV-only, raw artifacts lost.
+- [x] E2-B10-44 — reported complete; CSV-only, raw artifacts lost.
+- [x] E2-O01-42 — verified in accepted Organ archive below.
+- [x] E2-O01-43 — verified in accepted Organ archive below.
+- [x] E2-O01-44 — verified in accepted Organ archive below.
+- [x] E2-O03-42 — verified in accepted Organ archive below.
+- [x] E2-O03-43 — verified in accepted Organ archive below.
+- [x] E2-O03-44 — verified in accepted Organ archive below.
+- [x] E2-O10-42 — verified in accepted Organ archive below.
+- [x] E2-O10-43 — verified in accepted Organ archive below.
+- [x] E2-O10-44 — verified in accepted Organ archive below.
+- [x] E2-C-B42 — centralized Blood; reported complete, CSV-only/raw artifacts lost.
+- [x] E2-C-B43 — centralized Blood; reported complete, CSV-only/raw artifacts lost.
+- [x] E2-C-B44 — centralized Blood; reported complete, CSV-only/raw artifacts lost.
+- [x] E2-C-O42 — centralized Organ; verified completed final endpoint.
+- [x] E2-C-O43 — centralized Organ; verified completed; final 23.64%, diagnostic open.
+- [x] E2-C-O44 — centralized Organ; verified completed final endpoint.
+
+Accepted [Organ archive](../results/high_resolution/cnn_organ128_core_weighted_v1/results/high_resolution/cnn_organ128_core_weighted_v1/)
+and [Blood remainder summary](../results/high_resolution/cnn_blood128_remaining.csv).
+The nine Blood remainder groups are tracked as completed at summary level with
+an archival limitation. They have not passed the raw checks applied to Organ.
+Use their available aggregate metrics; per-round/per-class reconstruction and
+checkpoint inference are unavailable for these lost runs. E1 Blood and Organ
+archives remain available for those analyses and the demo.
 
 E2 contains 36 FL + 6 centralized jobs. E1 + E2 together require **48 unique
 training jobs**, after accounting for the six shared E1/E2 runs. Alpha 1.0 is
 less skewed than 0.1; it is not an IID partition.
 
-After accepting E1, **36 new jobs remain** for E2: BloodMNIST alpha 0.3/1.0 and
-its centralized models (15), plus the complete OrganAMNIST-128 core batch (21).
+After E1 there were 36 E2 jobs: Blood remainder (15) and Organ core (21).
+All 36 are now reported in the supplied results. Organ is raw-verified; Blood
+remains summary-only. No additional primary E2 training is requested at present.
+Document the loss in the report's reproducibility limitations rather than
+implying that the missing logs/checkpoints were verified.
 
 ### E3. Collaboration versus training alone — P1
 
@@ -281,6 +325,10 @@ positional-embedding/input-size policy; it is not part of the initial extension.
   BN buffers or appended control deltas as ordinary model updates.
 - [ ] Run the campaign summarizer; reconcile verified-run counts and missing runs.
 - [ ] Copy the full result folder out of Kaggle, not only the summary CSV.
+- [ ] For future long campaigns, split by dataset/seed into unique output folders
+  and persist/download each finished batch with a buffer before the session limit.
+  Save completed runs before starting the next batch; a zip only in the same
+  temporary session does not by itself ensure an external copy exists.
 - [ ] Add the accepted result path to this tracker and to one canonical run index.
 
 Per-run metadata/config should expose dataset, resolution, backbone, pretraining,
@@ -378,13 +426,19 @@ local-only jobs use less data. Counts exclude short smokes, tuning and seed-45 w
 | --- | ---: | ---: |
 | E2 CNN-128 main grid | 42 | 42 |
 | E1 ablation, additional after E2 reuse | 6 | 6 |
+| E1O Organ follow-up ablation, additional after E2 reuse | 6 | 6 |
 | E3 local-only, four clients per dataset | 8 | 24 |
 | E4 CNN-224, alpha 0.1 | 6 | 18 |
 | E5 MobileNet-224, alpha 0.1 | 6 | 18 |
 | E6 small ViT-224, alpha 0.1 | 6 | 18 |
-| **Total unique jobs** | **74** | **126** |
+| **Total unique jobs** | **80** | **132** |
 
-This is a prioritized scope, not a promise that 74 jobs fit the remaining quota.
+The 3 December E1O follow-up adds six jobs to the previous 74/126 inventory.
+E1+E2 now account for 48 reported unique jobs (33 raw-verified, 15 summary-only).
+The initial inventory therefore has 32 planned new jobs left, excluding smokes,
+diagnostics, tuning and any justified reruns. This is not a request to repeat E2.
+
+This is a prioritized scope, not a promise that 80 jobs fit the remaining quota.
 Before scheduling, estimate each family's cost from its own measured pilot
 runtime and leave a buffer. Do not multiply one BloodMNIST CNN runtime by every
 architecture/dataset. If quota is insufficient, reduce and document scope before
@@ -450,6 +504,22 @@ The [focused BloodMNIST config](../configs/cnn_blood128_remaining.yaml) matches
 E1's base training settings and schedules only missing E2 work. Review its prepared
 manifest by omitting `--execute` if needed. Across folders, retain one canonical
 analysis index containing the reused E1 cells and these new cells.
+
+### Next after the E2 review on 3 December
+
+Use the six-job Organ ablation while the centralized collapse is diagnosed and
+MobileNet support is prepared. Existing E2 FedAvg/FedBNS results are reused during
+analysis. Verify new partition hashes against E2 before combining the four methods.
+
+```bash
+python -m experiments.run_high_resolution --config configs/cnn_organ128_ablation_remaining.yaml --stage ablation --output_dir results/high_resolution/cnn_organ128_ablation_remaining_weighted_v1 --execute
+python -m experiments.summarize_high_resolution results/high_resolution/cnn_organ128_ablation_remaining_weighted_v1
+```
+
+Retain the original centralized final result, and assess its validation-selected
+checkpoint separately. Do not replace a failed final endpoint by a favorable test
+round. A BN-statistics diagnostic needs training data only for calibration and a
+declared evaluation policy; it is a separately labelled follow-up, not an invisible fix.
 
 E3 needs a local-only workflow. Focused E4 needs its own stage config; E5/E6 need
 backbone support first. The current CLI has no `--partitions` or `--model` override
