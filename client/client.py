@@ -50,7 +50,12 @@ from models import (
     set_parameters_fedbn,
     is_bn_key,
 )
-from datasets.medmnist_code import get_medmnist_datasets
+from datasets.medmnist_code import (
+    SUPPORTED_DATASETS,
+    SUPPORTED_IMAGE_SIZES,
+    get_medmnist_datasets,
+    parse_image_size,
+)
 from datasets.partition import load_partition, get_client_dataloader, get_partition_path
 from utils.path_utils import sanitize_run_name
 
@@ -566,10 +571,14 @@ class FedMedAIClient(fl.client.NumPyClient):
         fedsol_adaptive: bool = False,
         clip_grad_norm: Optional[float] = None,
         auto_resume: bool = True,
+        img_size: int = 28,
+        dataset_name: Optional[str] = None,
     ):
         self.client_id = client_id
         self.model_name = model_name
         self.num_classes = num_classes
+        self.img_size = parse_image_size(img_size)
+        self.dataset_name = str(dataset_name).lower().strip() if dataset_name else None
         self.train_loader = train_loader
         self.test_loader = test_loader
         self.local_epochs = local_epochs
@@ -632,7 +641,11 @@ class FedMedAIClient(fl.client.NumPyClient):
         self.device = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
         )
-        self.model = get_model(model_name, num_classes=num_classes).to(self.device)
+        self.model = get_model(
+            model_name,
+            num_classes=num_classes,
+            input_size=(self.img_size, self.img_size),
+        ).to(self.device)
 
         self.optimizer = _build_optimizer(
             self.optimizer_name,
@@ -655,6 +668,7 @@ class FedMedAIClient(fl.client.NumPyClient):
         print(
             f"[Client {self.client_id}] Initialized on {self.device} ({self.device_type}) | "
             f"IPv4: {self.device_ipv4} | train_samples={len(train_loader.dataset)} | "
+            f"img_size={self.img_size}x{self.img_size} | "
             f"Optimizer: {self.optimizer_name.upper()} | LR Mode: {self.lr_mode} (Initial LR: {self.learning_rate})"
         )
 
@@ -803,6 +817,8 @@ class FedMedAIClient(fl.client.NumPyClient):
                 "client_id": int(self.client_id),
                 "model_name": str(self.model_name),
                 "num_classes": int(self.num_classes),
+                "img_size": int(self.img_size),
+                "dataset": self.dataset_name,
                 "strategy": _canonical_strategy_name(strategy or self.strategy),
                 "optimizer_name": str(self.optimizer_name),
                 "momentum": float(self.momentum),
@@ -1823,7 +1839,17 @@ def main():
         help="Path to partition JSON. If None, auto-detect from data/partitions/",
     )
     parser.add_argument(
-        "--dataset", type=str, default=yaml_cfg.get("dataset", "bloodmnist"), help=f"Dataset name (bloodmnist, pathmnist, organamnist, dermamnist) (default: {yaml_cfg.get('dataset', 'bloodmnist')})"
+        "--dataset", type=str, default=yaml_cfg.get("dataset", "bloodmnist"), help=f"Dataset name (bloodmnist, pathmnist, organamnist) (default: {yaml_cfg.get('dataset', 'bloodmnist')})"
+    )
+    default_img_size = parse_image_size(yaml_cfg.get("img_size", yaml_cfg.get("image_size", 28)))
+    parser.add_argument(
+        "--img_size",
+        "--image_size",
+        dest="img_size",
+        type=int,
+        choices=list(SUPPORTED_IMAGE_SIZES),
+        default=default_img_size,
+        help=f"MedMNIST image resolution (28, 64, 128, 224) (default: {default_img_size})",
     )
     parser.add_argument(
         "--partition_mode", type=str, default=yaml_cfg.get("partition_mode", yaml_cfg.get("partition", "dirichlet_0.3")), help=f"Partition mode (default: {yaml_cfg.get('partition_mode', yaml_cfg.get('partition', 'dirichlet_0.3'))})"
@@ -2032,6 +2058,11 @@ def main():
     parser.set_defaults(save_metrics=True)
     args = parser.parse_args()
 
+    data_flag = str(args.dataset).lower().strip()
+    if data_flag not in SUPPORTED_DATASETS:
+        raise ValueError(f"Unsupported dataset '{args.dataset}'. Supported datasets: {SUPPORTED_DATASETS}")
+    args.img_size = parse_image_size(args.img_size)
+
     set_seed(args.seed)
 
     # Resolve partition path
@@ -2078,6 +2109,7 @@ def main():
         random_crop=args.random_crop,
         random_flip=args.random_flip,
         load_val=False,
+        img_size=args.img_size,
     )
     print(f"[Client {args.client_id}] Augmentation: augment={args.augment}, crop={args.random_crop}, flip={args.random_flip}")
     client_indices = load_partition(partition_path, split="train")
@@ -2161,6 +2193,8 @@ def main():
         fedsol_adaptive=args.fedsol_adaptive,
         clip_grad_norm=args.clip_grad_norm,
         auto_resume=args.auto_resume,
+        img_size=args.img_size,
+        dataset_name=args.dataset,
     )
 
     print(f"[Client {args.client_id}] Connecting to {args.server_address}...")

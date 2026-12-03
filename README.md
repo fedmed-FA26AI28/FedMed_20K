@@ -12,9 +12,9 @@ MedMNIST datasets are downloaded automatically on first run via `medmnist>=3.0.0
 
 | Dataset | Modality | Classes | Channels | Resolution |
 | :--- | :--- | :---: | :---: | :---: |
-| `pathmnist` | Colon Pathology | 9 | 3 (RGB) | 28×28 |
-| `bloodmnist` | Peripheral Blood Cells | 8 | 3 (RGB) | 28×28 |
-| `organamnist` | Abdominal CT Organs | 11 | 1 → 3 | 28×28 |
+| `pathmnist` | Colon Pathology | 9 | 3 (RGB) | 28 / 64 / 128 / 224 (default 28×28) |
+| `bloodmnist` | Peripheral Blood Cells | 8 | 3 (RGB) | 28 / 64 / 128 / 224 (default 28×28) |
+| `organamnist` | Abdominal CT Organs | 11 | 1 → 3 | 28 / 64 / 128 / 224 (default 28×28) |
 
 ### FL Aggregation Strategies (`algorithms/`)
 
@@ -237,8 +237,8 @@ python -m experiments.run_partition --dataset pathmnist --partition_mode practic
 # Dirichlet (alpha=0.3) partition on BloodMNIST for 12 clients
 python -m experiments.run_partition --dataset bloodmnist --partition_mode dirichlet_0.3 --num_clients 12 --local_test
 
-# Pathological partition on DermaMNIST for 5 clients
-python -m experiments.run_partition --dataset dermamnist --partition_mode pathological --num_clients 5 --local_test
+# Pathological partition on OrganAMNIST for 5 clients
+python -m experiments.run_partition --dataset organamnist --partition_mode pathological --num_clients 5 --local_test
 ```
 
 ### 6.3. Centralized Baseline Training

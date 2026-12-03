@@ -8,11 +8,13 @@ from typing import Callable, Optional, Dict, Any, List
 from gui.config_manager import (
     PROJECT_ROOT,
     DATASETS,
+    IMAGE_SIZES,
     STRATEGIES,
     MODELS,
     OPTIMIZERS,
     PARTITION_MODES,
     DEVICE_TYPES,
+    parse_image_size,
     load_partition_distribution,
     check_partition_exists,
     generate_partition_subprocess,
@@ -516,7 +518,7 @@ class ClientTab(ctk.CTkFrame):
         )
         self.fields["partition_mode"].set("practical")
 
-        # 4. Dataset
+        # 4. Dataset & Image Size
         self.fields["dataset"] = add_field(
             "Dataset:",
             ctk.CTkComboBox,
@@ -526,6 +528,15 @@ class ClientTab(ctk.CTkFrame):
             command=self._on_params_changed_unconfirm,
         )
         self.fields["dataset"].set("pathmnist")
+
+        self.fields["img_size"] = add_field(
+            "Image Size:",
+            ctk.CTkComboBox,
+            values=IMAGE_SIZES,
+            height=28,
+            font=ctk.CTkFont(size=11),
+        )
+        self.fields["img_size"].set("28x28")
 
         # 5. Strategy
         self.fields["strategy"] = add_field(
@@ -986,6 +997,7 @@ class ClientTab(ctk.CTkFrame):
             "--num_clients", self.fields["num_clients"].get().strip(),
             "--server_address", str(server_address),
             "--dataset", self.fields["dataset"].get(),
+            "--img_size", str(parse_image_size(self.fields["img_size"].get())),
             "--strategy", self.fields["strategy"].get(),
             "--model", self.fields["model"].get(),
             "--partition_mode", self.fields["partition_mode"].get(),

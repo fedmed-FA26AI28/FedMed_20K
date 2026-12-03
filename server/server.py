@@ -56,6 +56,7 @@ from flwr.server.server import evaluate_clients
 
 from models import get_model, set_seed, get_parameters, set_parameters
 from algorithms import get_strategy
+from datasets.medmnist_code import SUPPORTED_DATASETS, SUPPORTED_IMAGE_SIZES, parse_image_size
 from monitoring.metrics import FLMetricsRecorder
 from utils.path_utils import sanitize_run_name
 from monitoring.network import get_device_ipv4
@@ -412,12 +413,14 @@ def _get_evaluate_fn(
     num_classes: int = 8,
     recorder: Optional[FLMetricsRecorder] = None,
     model_name: str = "baseline_bn",
+    img_size: int = 28,
 ):
     """Return a server-side evaluation function for centralized evaluation on test set."""
     from datasets.medmnist_code import get_medmnist_datasets
     from torch.utils.data import DataLoader
 
-    _, _, test_dataset, _ = get_medmnist_datasets(dataset_name, download=True)
+    resolved_size = parse_image_size(img_size)
+    _, _, test_dataset, _ = get_medmnist_datasets(dataset_name, download=True, img_size=resolved_size)
     test_loader = DataLoader(test_dataset, batch_size=64, shuffle=False, num_workers=0)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -426,7 +429,7 @@ def _get_evaluate_fn(
         parameters_ndarrays: List[np.ndarray],
         config: Dict[str, Scalar],
     ) -> Optional[Tuple[float, Dict[str, Scalar]]]:
-        model = get_model(model_name, num_classes=num_classes).to(device)
+        model = get_model(model_name, num_classes=num_classes, input_size=(resolved_size, resolved_size)).to(device)
         set_parameters(model, parameters_ndarrays)
         model.eval()
 
@@ -631,7 +634,17 @@ def main():
         "--dataset",
         type=str,
         default=yaml_cfg.get("dataset", "bloodmnist"),
-        help=f"Dataset name (bloodmnist, pathmnist, organamnist, dermamnist) (default: {yaml_cfg.get('dataset', 'bloodmnist')})",
+        help=f"Dataset name (bloodmnist, pathmnist, organamnist) (default: {yaml_cfg.get('dataset', 'bloodmnist')})",
+    )
+    default_img_size = parse_image_size(yaml_cfg.get("img_size", yaml_cfg.get("image_size", 28)))
+    parser.add_argument(
+        "--img_size",
+        "--image_size",
+        dest="img_size",
+        type=int,
+        choices=list(SUPPORTED_IMAGE_SIZES),
+        default=default_img_size,
+        help=f"MedMNIST image resolution (28, 64, 128, 224) (default: {default_img_size})",
     )
     parser.add_argument("--partition_path", type=str,
                         default=yaml_cfg.get("partition_path"),
@@ -944,15 +957,19 @@ def main():
     server_ipv4 = get_device_ipv4()
 
     from medmnist import INFO
-    data_flag = args.dataset.lower()
+    data_flag = args.dataset.lower().strip()
+    if data_flag not in SUPPORTED_DATASETS:
+        raise ValueError(f"Unsupported dataset '{args.dataset}'. Supported datasets: {SUPPORTED_DATASETS}")
     if data_flag not in INFO:
         raise ValueError(f"Dataset '{args.dataset}' not found in MedMNIST INFO. Available datasets: {list(INFO.keys())}")
     num_classes = len(INFO[data_flag]['label'])
+    args.img_size = parse_image_size(args.img_size)
 
     print(f"\n{'='*60}")
     print(f"  FedMedAI FL Server")
     print(f"  Config Source: {pre_args.config}")
     print(f"  Dataset      : {args.dataset} (Classes: {num_classes})")
+    print(f"  Image Size   : {args.img_size}x{args.img_size}")
     print(f"  Model        : {args.model.upper()}")
     print(f"  Optimizer    : {args.optimizer.upper()}" + (f" (momentum={args.momentum})" if args.optimizer == "sgd" else ""))
     print(f"  Seed         : {args.seed}")
@@ -986,7 +1003,7 @@ def main():
     print(f"  Listen       : {args.host}:{args.port}")
     print(f"{'='*60}\n")
 
-    initial_model = get_model(args.model, num_classes=num_classes)
+    initial_model = get_model(args.model, num_classes=num_classes, input_size=(args.img_size, args.img_size))
     initial_params = ndarrays_to_parameters(get_parameters(initial_model))
 
     recorder = FLMetricsRecorder(
@@ -1060,6 +1077,7 @@ def main():
             num_classes=num_classes,
             recorder=recorder,
             model_name=args.model,
+            img_size=args.img_size,
         )
     elif args.strategy in fedbn_strategies:
         print("  [Server] Centralized server evaluation is disabled.\n"
@@ -1173,6 +1191,8 @@ def main():
 
     extra_metadata = {
         "run_name": run_name or timestamp,
+        "dataset": args.dataset,
+        "img_size": int(args.img_size),
         "strategy": args.strategy,
         "model": args.model,
         "optimizer": args.optimizer,
@@ -1205,7 +1225,7 @@ def main():
     best_pth_size = None
     best_params = strategy.get_best_parameters()
     if best_params is not None:
-        best_model = get_model(args.model, num_classes=num_classes)
+        best_model = get_model(args.model, num_classes=num_classes, input_size=(args.img_size, args.img_size))
         set_parameters(best_model, parameters_to_ndarrays(best_params))
         best_model_path = os.path.join(save_dir, "best_model.pth")
         torch.save(best_model.state_dict(), best_model_path)
@@ -1213,7 +1233,7 @@ def main():
         print(f"  Saved Best Model Checkpoint: {os.path.basename(best_model_path)} ({best_pth_size:.2f} KB)")
 
     if server.parameters is not None:
-        final_model = get_model(args.model, num_classes=num_classes)
+        final_model = get_model(args.model, num_classes=num_classes, input_size=(args.img_size, args.img_size))
         set_parameters(final_model, parameters_to_ndarrays(server.parameters))
         final_model_path = os.path.join(save_dir, "final_model.pth")
         torch.save(final_model.state_dict(), final_model_path)

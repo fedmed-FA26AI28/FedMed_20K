@@ -7,9 +7,18 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Tuple, Any, Optional
 
+from datasets.medmnist_code import parse_image_size
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-DATASETS = ["pathmnist", "bloodmnist", "organamnist", "dermamnist"]
+DATASETS = ["pathmnist", "bloodmnist", "organamnist"]
+IMAGE_SIZES = ["28x28", "64x64", "128x128", "224x224"]
+
+
+def format_image_size(size: Any) -> str:
+    """Format a MedMNIST image resolution into canonical 'NxN' dropdown label."""
+    resolved = parse_image_size(size)
+    return f"{resolved}x{resolved}"
 STRATEGIES = [
     "fedbns",
     "fedavg",

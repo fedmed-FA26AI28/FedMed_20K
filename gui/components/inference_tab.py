@@ -19,7 +19,7 @@ from matplotlib.figure import Figure
 from PIL import Image
 
 from gui import theme as T
-from gui.config_manager import DATASETS, PROJECT_ROOT
+from gui.config_manager import DATASETS, IMAGE_SIZES, PROJECT_ROOT, format_image_size, parse_image_size
 from inference.engine import (
     CheckpointInfo,
     DatasetEvaluationResult,
@@ -205,7 +205,30 @@ class InferenceTab(ctk.CTkFrame):
             command=lambda _v: self._notify_state_change(),
         )
         self.cmb_dataset.set("bloodmnist")
-        self.cmb_dataset.pack(side="left", padx=(0, 14))
+        self.cmb_dataset.pack(side="left", padx=(0, 12))
+
+        ctk.CTkLabel(
+            row2,
+            text="Size:",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=T.MUTED,
+        ).pack(side="left", padx=(0, 6))
+
+        self.cmb_img_size = ctk.CTkComboBox(
+            row2,
+            values=list(IMAGE_SIZES),
+            width=94,
+            height=28,
+            font=ctk.CTkFont(size=11),
+            fg_color=T.SURFACE,
+            border_color=T.BORDER,
+            text_color=T.TEXT,
+            button_color=T.PRIMARY,
+            button_hover_color=T.PRIMARY_HOVER,
+            command=lambda _v: self._on_img_size_changed(_v),
+        )
+        self.cmb_img_size.set("28x28")
+        self.cmb_img_size.pack(side="left", padx=(0, 12))
 
         ctk.CTkLabel(
             row2,
@@ -390,7 +413,7 @@ class InferenceTab(ctk.CTkFrame):
 
         self.lbl_img_meta = ctk.CTkLabel(
             meta_box,
-            text="Source: —  |  Preprocessing: 28×28 deterministic normalize [-1, 1]",
+            text="Source: —  |  Preprocessing: deterministic normalize [-1, 1]",
             font=ctk.CTkFont(size=10),
             text_color=T.MUTED,
             anchor="w",
@@ -1010,9 +1033,10 @@ class InferenceTab(ctk.CTkFrame):
             def _apply():
                 if info.inferred_dataset and info.inferred_dataset in DATASETS:
                     self.cmb_dataset.set(info.inferred_dataset)
+                self.cmb_img_size.set(format_image_size(info.img_size))
                 self.cmb_model_arch.set(info.model_name)
                 hint = (
-                    f"Detected {info.model_name} · {info.num_classes} classes "
+                    f"Detected {info.model_name} · {info.num_classes} classes · {info.img_size}×{info.img_size} "
                     f"({info.inferred_dataset or 'unknown dataset'}) · format: {info.checkpoint_format}"
                 )
                 self.lbl_ckpt_hint.configure(text=hint, text_color=T.MUTED)
@@ -1046,6 +1070,7 @@ class InferenceTab(ctk.CTkFrame):
                     model_name=arch_val,
                     dataset_name=dataset_val,
                     device=device_val,
+                    img_size=None,
                 )
             except Exception as exc:
                 err_msg = str(exc)
@@ -1067,8 +1092,10 @@ class InferenceTab(ctk.CTkFrame):
                 self.btn_load_model.configure(state="normal", text="Load Model")
                 if info.get("dataset_name") in DATASETS:
                     self.cmb_dataset.set(info["dataset_name"])
+                if info.get("img_size") is not None:
+                    self.cmb_img_size.set(format_image_size(info["img_size"]))
                 dev_label = str(info["device"]).upper()
-                badge = f"Loaded · {info['model_name']} · {info['num_classes']} cls · {dev_label}"
+                badge = f"Loaded · {info['model_name']} · {info['num_classes']} cls · {info['img_size']}×{info['img_size']} · {dev_label}"
                 self.lbl_model_status.configure(text=badge, text_color=T.SUCCESS, fg_color=T.SUCCESS_SURFACE)
                 self.lbl_ckpt_hint.configure(
                     text=f"{info['filename']} ({info['total_params']:,} params) ready for inference.",
@@ -1110,13 +1137,33 @@ class InferenceTab(ctk.CTkFrame):
         if self.engine.is_loaded():
             self._run_single_prediction_async()
 
+    def _selected_img_size(self) -> int:
+        if hasattr(self, "cmb_img_size"):
+            try:
+                return parse_image_size(self.cmb_img_size.get())
+            except ValueError:
+                return 28
+        return 28
+
+    def _on_img_size_changed(self, _val: str):
+        if self._current_image_source is not None and isinstance(self._current_image_source, Image.Image):
+            self._update_image_preview(
+                self._current_image_source,
+                self._current_image_desc or "Selected Image",
+                ground_truth=self._current_ground_truth,
+            )
+        self._notify_state_change()
+
     def _load_random_val_sample_async(self):
         ds = self.cmb_dataset.get().strip().lower()
+        img_sz = self._selected_img_size()
         self.btn_random_sample.configure(state="disabled", text="Fetching...")
 
         def _worker():
             try:
-                pil_img, label_int, idx, total = self.engine.get_dataset_sample(ds, split="val", index=None)
+                pil_img, label_int, idx, total = self.engine.get_dataset_sample(
+                    ds, split="val", index=None, img_size=img_sz
+                )
             except Exception as exc:
                 err = str(exc)
 
@@ -1130,7 +1177,7 @@ class InferenceTab(ctk.CTkFrame):
             def _on_ok():
                 self.btn_random_sample.configure(state="normal", text="Random Val Sample")
                 self._current_image_source = pil_img
-                self._current_image_desc = f"{ds} val #{idx} / {total}"
+                self._current_image_desc = f"{ds} ({img_sz}x{img_sz}) val #{idx} / {total}"
                 self._current_ground_truth = label_int
                 self._current_sample_index = idx
                 self._update_image_preview(pil_img, self._current_image_desc, ground_truth=label_int, dataset_name=ds)
@@ -1156,10 +1203,15 @@ class InferenceTab(ctk.CTkFrame):
         else:
             disp.thumbnail((box_size, box_size), Image.Resampling.LANCZOS)
 
+        target_sz = (
+            self._loaded_info.get("img_size")
+            if isinstance(self._loaded_info, dict) and self._loaded_info.get("img_size")
+            else self._selected_img_size()
+        )
         self._preview_ctk_image = ctk.CTkImage(light_image=disp, dark_image=disp, size=disp.size)
         self.lbl_img_preview.configure(image=self._preview_ctk_image, text="")
         self.lbl_img_meta.configure(
-            text=f"Source: {source_label}  |  Raw: {orig_w}×{orig_h} ({pil_img.mode})  →  28×28 Norm [-1, 1]"
+            text=f"Source: {source_label}  |  Raw: {orig_w}×{orig_h} ({pil_img.mode})  →  {target_sz}×{target_sz} Norm [-1, 1]"
         )
 
         if ground_truth is not None:
@@ -1190,6 +1242,7 @@ class InferenceTab(ctk.CTkFrame):
 
         image_source = self._current_image_source
         ds = self.cmb_dataset.get().strip().lower()
+        img_sz = self._selected_img_size()
         gt_idx = self._current_ground_truth
         src_desc = self._current_image_desc
 
@@ -1198,7 +1251,7 @@ class InferenceTab(ctk.CTkFrame):
 
         def _worker():
             try:
-                res = self.engine.predict_image(image_source=image_source, dataset_name=ds)
+                res = self.engine.predict_image(image_source=image_source, dataset_name=ds, img_size=img_sz)
             except Exception as exc:
                 err = str(exc)
 
@@ -1341,6 +1394,7 @@ class InferenceTab(ctk.CTkFrame):
             return
 
         ds = self.cmb_dataset.get().strip().lower()
+        img_sz = self._selected_img_size()
         split = self._selected_eval_split()
         batch_size = self._parse_batch_size()
 
@@ -1351,7 +1405,7 @@ class InferenceTab(ctk.CTkFrame):
         self.btn_load_model.configure(state="disabled")
         self.eval_progress.set(0.0)
         self.lbl_eval_progress.configure(
-            text=f"Preparing {ds} ({split}) dataset...",
+            text=f"Preparing {ds} {img_sz}x{img_sz} ({split}) dataset...",
             text_color=T.TEXT,
         )
 
@@ -1382,6 +1436,7 @@ class InferenceTab(ctk.CTkFrame):
                     batch_size=batch_size,
                     progress_cb=_on_progress,
                     cancel_event=self._cancel_event,
+                    img_size=img_sz,
                 )
             except InterruptedError:
                 def _on_cancel():
@@ -1753,7 +1808,9 @@ class InferenceTab(ctk.CTkFrame):
             num_cls = None
 
         ds = self.cmb_dataset.get().strip().upper() if hasattr(self, "cmb_dataset") else "BLOODMNIST"
-        ds_val = f"{ds}" if num_cls is None else f"{ds} ({num_cls} cls)"
+        img_sz = self._selected_img_size()
+        sz_label = f"{img_sz}x{img_sz}"
+        ds_val = f"{ds} · {sz_label}" if num_cls is None else f"{ds} ({num_cls} cls · {sz_label})"
         if self._active_mode == "single":
             ds_sub = "Mode: Single Image Prediction"
         else:

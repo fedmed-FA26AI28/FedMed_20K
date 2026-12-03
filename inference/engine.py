@@ -22,19 +22,28 @@ from PIL import Image
 from sklearn.metrics import confusion_matrix, precision_recall_fscore_support
 from torch.utils.data import DataLoader
 
-from datasets.medmnist_code import get_medmnist_datasets
+from datasets.medmnist_code import (
+    SUPPORTED_DATASETS,
+    SUPPORTED_IMAGE_SIZES,
+    get_medmnist_datasets,
+    parse_image_size,
+)
 from models.baseline_bn import BaselineBN
 from models.factory import count_parameters, get_model
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-SUPPORTED_DATASETS: Tuple[str, ...] = ("pathmnist", "bloodmnist", "organamnist", "dermamnist")
-
 CLASS_COUNT_TO_DATASET: Dict[int, str] = {
-    7: "dermamnist",
     8: "bloodmnist",
     9: "pathmnist",
     11: "organamnist",
+}
+
+FLATTENED_DIM_TO_IMG_SIZE: Dict[int, int] = {
+    1024: 28,
+    10816: 64,
+    53824: 128,
+    179776: 224,
 }
 
 SHORT_CLASS_NAMES: Dict[str, List[str]] = {
@@ -47,15 +56,6 @@ SHORT_CLASS_NAMES: Dict[str, List[str]] = {
         "Monocyte",
         "Neutrophil",
         "Platelet",
-    ],
-    "dermamnist": [
-        "AKIEC",
-        "BCC",
-        "BKL",
-        "DF",
-        "Melanoma",
-        "NV",
-        "VASC",
     ],
     "pathmnist": [
         "Adipose",
@@ -110,6 +110,7 @@ class CheckpointInspection:
     inferred_dataset: Optional[str]
     checkpoint_format: str
     extra_meta: Dict[str, Any] = field(default_factory=dict)
+    img_size: int = 28
 
 
 @dataclass
@@ -127,6 +128,7 @@ class SinglePredictionResult:
     dataset_name: str
     image_source: str
     preview_image: Any
+    img_size: int = 28
 
 
 @dataclass
@@ -157,6 +159,7 @@ class DatasetEvaluationResult:
     per_class: List[Dict[str, Any]]
     elapsed_seconds: float
     samples_per_sec: float
+    img_size: int = 28
 
 
 def get_dataset_n_channels(dataset_name: str) -> int:
@@ -304,6 +307,8 @@ def extract_state_dict_and_meta(raw_obj: Any) -> Tuple[Dict[str, torch.Tensor], 
         "model_name",
         "model",
         "num_classes",
+        "img_size",
+        "image_size",
         "strategy",
         "dataset",
         "last_server_round",
@@ -384,6 +389,26 @@ def inspect_checkpoint(checkpoint_path: Union[str, Path]) -> CheckpointInspectio
     if inferred_ds is None:
         inferred_ds = CLASS_COUNT_TO_DATASET.get(num_classes)
 
+    detected_img_size: Optional[int] = None
+    if "fc1.weight" in sd and sd["fc1.weight"].ndim == 2:
+        flat_dim = int(sd["fc1.weight"].shape[1])
+        detected_img_size = FLATTENED_DIM_TO_IMG_SIZE.get(flat_dim)
+    if detected_img_size is None:
+        for cand_sz in (
+            extra_meta.get("img_size"),
+            extra_meta.get("image_size"),
+            sibling_meta.get("img_size"),
+            sibling_meta.get("image_size"),
+        ):
+            if cand_sz is not None:
+                try:
+                    detected_img_size = parse_image_size(cand_sz)
+                    break
+                except ValueError:
+                    pass
+    if detected_img_size is None:
+        detected_img_size = 28
+
     return CheckpointInspection(
         path=str(ckpt_path),
         model_name=detected_model,
@@ -393,6 +418,7 @@ def inspect_checkpoint(checkpoint_path: Union[str, Path]) -> CheckpointInspectio
         inferred_dataset=inferred_ds,
         checkpoint_format=ckpt_format,
         extra_meta=extra_meta,
+        img_size=detected_img_size,
     )
 
 
@@ -418,8 +444,9 @@ class ModelInferenceEngine:
         self.inspection: Optional[CheckpointInspection] = None
         self.model_name: Optional[str] = None
         self.dataset_name: Optional[str] = None
+        self.img_size: int = 28
         self.total_params: int = 0
-        self._raw_datasets: Dict[Tuple[str, str], Any] = {}
+        self._raw_datasets: Dict[Tuple[str, str, int], Any] = {}
 
     def is_loaded(self) -> bool:
         return self.model is not None and self.inspection is not None
@@ -430,6 +457,7 @@ class ModelInferenceEngine:
         model_name: str = "auto",
         dataset_name: Optional[str] = None,
         device: str = "auto",
+        img_size: Optional[Union[int, str]] = None,
     ) -> Dict[str, Any]:
         """Inspect and load a checkpoint onto the selected device in eval mode."""
         ckpt_path = Path(checkpoint_path).expanduser().resolve()
@@ -437,13 +465,23 @@ class ModelInferenceEngine:
         sd, _, _ = extract_state_dict_and_meta(raw)
         inspection = inspect_checkpoint(ckpt_path)
 
+        resolved_size = inspection.img_size
+        if img_size is not None and str(img_size).strip().lower() not in ("", "auto"):
+            requested_size = parse_image_size(img_size)
+            if requested_size != inspection.img_size:
+                raise ValueError(
+                    f"Image size mismatch: checkpoint expects {inspection.img_size}x{inspection.img_size} input, "
+                    f"but {requested_size}x{requested_size} was selected."
+                )
+            resolved_size = requested_size
+
         req_model = str(model_name or "auto").lower().strip()
         resolved_model = inspection.model_name if req_model in ("", "auto") else req_model
         if resolved_model == "baseline_bn" and inspection.include_fc_bn:
             model = BaselineBN(
                 num_classes=inspection.num_classes,
                 in_channels=inspection.in_channels,
-                input_size=(28, 28),
+                input_size=(resolved_size, resolved_size),
                 include_fc_bn=True,
             )
         else:
@@ -451,7 +489,7 @@ class ModelInferenceEngine:
                 model_name=resolved_model,
                 num_classes=inspection.num_classes,
                 in_channels=inspection.in_channels,
-                input_size=(28, 28),
+                input_size=(resolved_size, resolved_size),
             )
 
         model.load_state_dict(sd, strict=True)
@@ -473,6 +511,7 @@ class ModelInferenceEngine:
             self.inspection = inspection
             self.model_name = resolved_model
             self.dataset_name = resolved_ds
+            self.img_size = resolved_size
             self.total_params = total_params
 
         return {
@@ -482,6 +521,7 @@ class ModelInferenceEngine:
             "num_classes": inspection.num_classes,
             "in_channels": inspection.in_channels,
             "dataset_name": resolved_ds,
+            "img_size": resolved_size,
             "device": str(target_device),
             "total_params": total_params,
             "checkpoint_format": inspection.checkpoint_format,
@@ -516,13 +556,18 @@ class ModelInferenceEngine:
             return handle.copy()
 
     @staticmethod
-    def preprocess_pil_image(pil_img: Image.Image, dataset_name: str) -> torch.Tensor:
+    def preprocess_pil_image(
+        pil_img: Image.Image,
+        dataset_name: str,
+        img_size: Union[int, str] = 28,
+    ) -> torch.Tensor:
         """Apply the deterministic MedMNIST validation/test preprocessing transform."""
+        resolved_size = parse_image_size(img_size)
         n_channels = get_dataset_n_channels(dataset_name)
         target_mode = "L" if n_channels == 1 else "RGB"
         converted = pil_img.convert(target_mode)
-        if converted.size != (28, 28):
-            converted = converted.resize((28, 28), Image.Resampling.BILINEAR)
+        if converted.size != (resolved_size, resolved_size):
+            converted = converted.resize((resolved_size, resolved_size), Image.Resampling.BILINEAR)
 
         steps: List[Any] = [transforms.ToTensor()]
         if n_channels == 1:
@@ -536,7 +581,7 @@ class ModelInferenceEngine:
         if not self.is_loaded() or self.inspection is None:
             raise RuntimeError("No model is loaded. Please load a trained checkpoint first.")
         ds = str(dataset_name or self.dataset_name or "").lower().strip()
-        if ds not in INFO:
+        if ds not in SUPPORTED_DATASETS or ds not in INFO:
             raise ValueError(f"Unsupported dataset '{dataset_name}'. Expected one of: {SUPPORTED_DATASETS}")
         ds_classes = len(INFO[ds]["label"])
         if ds_classes != self.inspection.num_classes:
@@ -546,13 +591,28 @@ class ModelInferenceEngine:
             )
         return ds
 
+    def _validate_img_size_match(self, img_size: Optional[Union[int, str]] = None) -> int:
+        if not self.is_loaded() or self.inspection is None:
+            raise RuntimeError("No model is loaded. Please load a trained checkpoint first.")
+        if img_size is None or str(img_size).strip().lower() in ("", "auto"):
+            return self.img_size
+        requested_size = parse_image_size(img_size)
+        if requested_size != self.img_size:
+            raise ValueError(
+                f"Image size mismatch: loaded model expects {self.img_size}x{self.img_size} input, "
+                f"but {requested_size}x{requested_size} was selected."
+            )
+        return requested_size
+
     def predict_image(
         self,
         image_source: Union[str, Path, Image.Image],
         dataset_name: Optional[str] = None,
+        img_size: Optional[Union[int, str]] = None,
     ) -> SinglePredictionResult:
         """Run single-image inference and return ranked probabilities across all classes."""
         ds = self._validate_dataset_class_match(dataset_name or self.dataset_name or "")
+        resolved_size = self._validate_img_size_match(img_size)
 
         if isinstance(image_source, Image.Image):
             pil_img = image_source.copy()
@@ -564,7 +624,7 @@ class ModelInferenceEngine:
 
         orig_size = pil_img.size
         orig_mode = pil_img.mode
-        batch = self.preprocess_pil_image(pil_img, ds)
+        batch = self.preprocess_pil_image(pil_img, ds, img_size=resolved_size)
 
         full_names, short_names = get_class_names(ds, self.inspection.num_classes)
 
@@ -610,6 +670,7 @@ class ModelInferenceEngine:
             dataset_name=ds,
             image_source=source_desc,
             preview_image=pil_img,
+            img_size=resolved_size,
         )
 
     def get_dataset_sample(
@@ -617,21 +678,23 @@ class ModelInferenceEngine:
         dataset_name: str,
         split: str = "val",
         index: Optional[int] = None,
+        img_size: Union[int, str] = 28,
     ) -> Tuple[Image.Image, int, int, int]:
         """Fetch a raw PIL image and integer ground-truth label from MedMNIST split."""
         ds = str(dataset_name or "").lower().strip()
-        if ds not in INFO:
-            raise ValueError(f"Unsupported dataset '{dataset_name}'.")
+        if ds not in SUPPORTED_DATASETS or ds not in INFO:
+            raise ValueError(f"Unsupported dataset '{dataset_name}'. Expected one of: {SUPPORTED_DATASETS}")
+        resolved_size = parse_image_size(img_size)
         split_clean = "test" if str(split).lower().strip() == "test" else "val"
 
-        key = (ds, split_clean)
+        key = (ds, split_clean, resolved_size)
         raw_ds = self._raw_datasets.get(key)
         if raw_ds is None:
             import medmnist as _medmnist
 
             info = INFO[ds]
             data_cls = getattr(_medmnist, info["python_class"])
-            raw_ds = data_cls(split=split_clean, transform=None, download=True, mmap_mode="r")
+            raw_ds = data_cls(split=split_clean, transform=None, download=True, size=resolved_size, mmap_mode="r")
             self._raw_datasets[key] = raw_ds
 
         total = len(raw_ds)
@@ -650,9 +713,11 @@ class ModelInferenceEngine:
         progress_cb: Optional[Callable[[int, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         dataset_override: Optional[Any] = None,
+        img_size: Optional[Union[int, str]] = None,
     ) -> DatasetEvaluationResult:
         """Evaluate loaded model across the entire validation (or test) split."""
         ds = self._validate_dataset_class_match(dataset_name)
+        resolved_size = self._validate_img_size_match(img_size)
         assert self.inspection is not None and self.model is not None and self.loaded_path is not None
 
         split_clean = "test" if str(split).lower().strip() == "test" else "val"
@@ -667,6 +732,7 @@ class ModelInferenceEngine:
                 download=True,
                 augment=False,
                 load_val=(split_clean == "val"),
+                img_size=resolved_size,
             )
             eval_ds = val_ds if split_clean == "val" else test_ds
 
@@ -811,6 +877,7 @@ class ModelInferenceEngine:
             per_class=per_class,
             elapsed_seconds=float(elapsed),
             samples_per_sec=float(total_samples / elapsed),
+            img_size=resolved_size,
         )
 
 
@@ -823,6 +890,7 @@ def export_evaluation_csv(result: DatasetEvaluationResult, filepath: Union[str, 
         writer = csv.writer(f)
         writer.writerow(["SECTION", "METRIC", "VALUE"])
         writer.writerow(["Summary", "Dataset", result.dataset_name])
+        writer.writerow(["Summary", "Image Size", f"{result.img_size}x{result.img_size}"])
         writer.writerow(["Summary", "Split", result.split])
         writer.writerow(["Summary", "Model Architecture", result.model_name])
         writer.writerow(["Summary", "Checkpoint Path", result.model_path])

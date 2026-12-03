@@ -58,6 +58,10 @@ while [[ $# -gt 0 ]]; do
             RAW_DATASETS="$2"
             shift 2
             ;;
+        --img_size|--image_size|--img-size)
+            IMG_SIZE="$2"
+            shift 2
+            ;;
         -n|--name|--base_name|--base-name)
             CUSTOM_BASE_NAME="$2"
             shift 2
@@ -90,7 +94,8 @@ while [[ $# -gt 0 ]]; do
             echo ""
             echo "Options:"
             echo "  -m, --model <name>       Model architecture (baseline_bn, baseline)"
-            echo "  -d, --dataset <name>     Dataset name (pathmnist, bloodmnist, organamnist, dermamnist)"
+            echo "  -d, --dataset <name>     Dataset name (pathmnist, bloodmnist, organamnist)"
+            echo "      --img_size <int>     Image resolution: 28, 64, 128, 224 (default: 28)"
             echo "  -e, --epochs <int>       Number of training epochs (default: 400)"
             echo "  -b, --batch_size <int>   Batch size (default: 256)"
             echo "      --optimizer <name>   Optimizer: sgd, adam, adamw (default: sgd)"
@@ -166,6 +171,7 @@ TOTAL_DATASETS=${#DATASETS[@]}
 
 # Centralized Training Hyperparameters (Identical to configs/experiment.yaml, except epochs=400)
 CONFIG_FILE="${CONFIG_FILE:-${CONFIG:-configs/experiment.yaml}}"
+IMG_SIZE="${IMG_SIZE:-28}"
 EPOCHS="${EPOCHS:-400}"
 BATCH_SIZE="${BATCH_SIZE:-256}"
 OPTIMIZER="${OPTIMIZER:-sgd}"
@@ -217,7 +223,7 @@ echo "  FedMedAI Centralized Training Benchmark Suite Starting"
 echo "=================================================================="
 echo "  Config Source : $CONFIG_FILE"
 echo "  Models        : ${MODELS[*]} ($TOTAL_MODELS model(s))"
-echo "  Datasets      : ${DATASETS[*]} ($TOTAL_DATASETS dataset(s))"
+echo "  Datasets      : ${DATASETS[*]} ($TOTAL_DATASETS dataset(s), ${IMG_SIZE}x${IMG_SIZE})"
 echo "  Runs/Config   : $RUNS_PER_CONFIG (Seeds: ${SEEDS[*]})"
 echo "  Total Runs    : $TOTAL_ALL_RUNS total sequential centralized experiments"
 echo "  Epochs        : $EPOCHS | Batch Size: $BATCH_SIZE"
@@ -304,6 +310,7 @@ for m_idx in "${!MODELS[@]}"; do
 
             "$PYTHON" -u -m experiments.train_centralized \
                 --dataset "$CURRENT_DATASET" \
+                --img_size "$IMG_SIZE" \
                 --model "$CURRENT_MODEL" \
                 --epochs "$EPOCHS" \
                 --batch_size "$BATCH_SIZE" \

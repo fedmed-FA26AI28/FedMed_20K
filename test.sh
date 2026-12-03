@@ -110,6 +110,7 @@ done
 TOTAL_PARTITIONS=${#PARTITIONS[@]}
 
 # Training Hyperparameters (can also be overridden via environment variables):
+IMG_SIZE="${IMG_SIZE:-28}"
 ROUNDS="${ROUNDS:-80}"
 BATCH_SIZE="${BATCH_SIZE:-256}"
 LR="${LR:-0.01}"
@@ -153,7 +154,7 @@ echo "  FedMedAI Automated Benchmark Suite Starting"
 echo "=================================================================="
 echo "  Strategies    : ${STRATEGIES[*]} ($TOTAL_STRATEGIES strategy/strategies)"
 echo "  Model         : $MODEL"
-echo "  Datasets      : ${DATASETS[*]} ($TOTAL_DATASETS dataset(s))"
+echo "  Datasets      : ${DATASETS[*]} ($TOTAL_DATASETS dataset(s), ${IMG_SIZE}x${IMG_SIZE})"
 echo "  Partitions    : ${PARTITIONS[*]} ($TOTAL_PARTITIONS partition(s))"
 echo "  Runs/Config   : $RUNS_PER_CONFIG (Seeds: ${SEEDS[*]})"
 echo "  Total Runs    : $TOTAL_ALL_RUNS total sequential FL experiments"
@@ -228,6 +229,7 @@ for d_idx in "${!DATASETS[@]}"; do
                     --partitions "$CURRENT_PARTITION" \
                     --batch_size "$BATCH_SIZE" \
                     --datasets "$CURRENT_DATASET" \
+                    --img_size "$IMG_SIZE" \
                     --local_test \
                     --model "$MODEL" \
                     --optimizer "$OPTIMIZER" \

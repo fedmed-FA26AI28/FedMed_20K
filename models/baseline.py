@@ -24,6 +24,7 @@ class BaselineCNN(nn.Module):
         super().__init__()
         self.num_classes = num_classes
         self.in_channels = in_channels
+        self.input_size = tuple(input_size)
         self.padding = padding
 
         # Classic 4-layer CNN without padding (valid conv):

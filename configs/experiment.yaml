@@ -11,8 +11,9 @@
 # ==============================================================================
 
 # --- Dataset and Architecture ---
-# Supported datasets: 'bloodmnist', 'pathmnist', 'organamnist', 'dermamnist'
+# Supported datasets: 'bloodmnist', 'pathmnist', 'organamnist'
 dataset: pathmnist
+img_size: 28                      # MedMNIST image resolution: 28, 64, 128, or 224
 # Supported models: 'baseline_bn' (FedSLD CNN with BatchNorm) or 'baseline' (Classic CNN without BatchNorm)
 model: baseline_bn
 optimizer: sgd                   # Client optimizer: 'adam', 'sgd', or 'adamw'
@@ -113,7 +114,8 @@ active_clients: null
 # Centralized Baseline Training (experiments/train_centralized.py)
 # ──────────────────────────────────────────────────────────────────────────────
 centralized:
-  dataset: pathmnist              # Options: 'bloodmnist', 'pathmnist', 'organamnist', 'dermamnist'
+  dataset: pathmnist              # Options: 'bloodmnist', 'pathmnist', 'organamnist'
+  img_size: 28                    # MedMNIST image resolution: 28, 64, 128, or 224
   model: baseline_bn                 # Options: 'baseline' (FedSLD classic CNN) or 'baseline_bn' (Baseline with BN)
   optimizer: sgd                  # Options: 'sgd', 'adam', or 'adamw'
   momentum: 0.9

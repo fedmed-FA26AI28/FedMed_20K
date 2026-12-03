@@ -39,7 +39,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from datasets.medmnist_code import get_medmnist_datasets
+from datasets.medmnist_code import (
+    SUPPORTED_DATASETS,
+    SUPPORTED_IMAGE_SIZES,
+    get_medmnist_datasets,
+    parse_image_size,
+)
 from datasets.partition import (
     dirichlet_partition,
     pathological_partition,
@@ -373,8 +378,10 @@ def run_single_experiment(
     clip_grad_norm: Optional[float] = None,
     fedsld_epsilon: float = 1e-6,
     fedsld_reduction: str = "mean",
+    img_size: int = 28,
 ) -> Dict[str, Any]:
     """Execute a single FL training run (1 Server + N Clients) as isolated subprocesses."""
+    resolved_img_size = parse_image_size(img_size)
     run_dir.mkdir(parents=True, exist_ok=True)
     server_log_path = run_dir / "server.log"
     clients_dir = run_dir / "clients"
@@ -384,7 +391,7 @@ def run_single_experiment(
     host = "127.0.0.1"
 
     print(f"\n{'-'*65}")
-    print(f"  Launching FL Server: {strategy.upper()} | Model: {model.upper()} | Optimizer: {optimizer.upper()} | Dataset: {dataset_name} | Partition: {partition_mode} | Port: {port} | LocalTest: {local_test} | Seed: {seed}")
+    print(f"  Launching FL Server: {strategy.upper()} | Model: {model.upper()} | Optimizer: {optimizer.upper()} | Dataset: {dataset_name} ({resolved_img_size}x{resolved_img_size}) | Partition: {partition_mode} | Port: {port} | LocalTest: {local_test} | Seed: {seed}")
     print(f"  Artifact Directory : {run_dir}")
     print(f"{'-'*65}")
 
@@ -394,6 +401,7 @@ def run_single_experiment(
         "--config", str(config_path),
         "--strategy", strategy,
         "--dataset", dataset_name,
+        "--img_size", str(resolved_img_size),
         "--partition_path", str(partition_path),
         "--model", model,
         "--optimizer", optimizer,
@@ -524,6 +532,7 @@ def run_single_experiment(
                 python_exe, "-u", "-m", client_module,
                 "--config", str(config_path),
                 "--dataset", dataset_name,
+                "--img_size", str(resolved_img_size),
                 "--client_id", str(cid),
                 "--server_address", f"{host}:{port}",
                 "--partition_path", str(partition_path),
@@ -1191,7 +1200,8 @@ def main():
     parser = argparse.ArgumentParser(description="FedMedAI Automated Multi-Strategy & Multi-Partition Simulation")
     parser.add_argument("--config", type=str, default="configs/simulation.yaml")
     parser.add_argument("--num_clients", type=int, default=None)
-    parser.add_argument("--datasets", type=str, nargs="+", default=None, help="Datasets to benchmark (e.g. bloodmnist pathmnist organamnist dermamnist)")
+    parser.add_argument("--datasets", type=str, nargs="+", default=None, help="Datasets to benchmark (e.g. bloodmnist pathmnist organamnist)")
+    parser.add_argument("--img_size", "--image_size", dest="img_size", type=int, choices=list(SUPPORTED_IMAGE_SIZES), default=None, help="MedMNIST image resolution (28, 64, 128, 224)")
     parser.add_argument("--partitions", type=str, nargs="+", default=None)
     parser.add_argument("--strategies", type=str, nargs="+", default=None)
     parser.add_argument("--rounds", type=int, default=None)
@@ -1314,6 +1324,12 @@ def main():
     if timeout_per_run is None or timeout_per_run <= 0:
         timeout_per_run = 0
     datasets = [d.lower().strip() for d in datasets]
+    for ds_item in datasets:
+        if ds_item not in SUPPORTED_DATASETS:
+            raise ValueError(f"Unsupported dataset '{ds_item}'. Supported datasets: {SUPPORTED_DATASETS}")
+    img_size = parse_image_size(
+        args.img_size if args.img_size is not None else cfg.get("img_size", cfg.get("image_size", 28))
+    )
     partitions = ["dirichlet_0.3" if p.lower().strip() == "dirichlet" else p.lower().strip() for p in partitions]
     strategies = [s.lower().strip() for s in strategies]
 
@@ -1365,6 +1381,7 @@ def main():
     print(f"  Client Module    : {client_module} ({'Parallel Execution' if client_module == 'client.client' else 'Sequential GPU Lock'})")
     print(f"  Timeout per Run  : {timeout_desc}")
     print(f"  Datasets         : {datasets}")
+    print(f"  Image Size       : {img_size}x{img_size}")
     print(f"  Partitions       : {partitions}")
     print(f"  Strategies       : {strategies}")
     total_runs = len(datasets) * len(partitions) * len(strategies)
@@ -1444,6 +1461,7 @@ def main():
                     num_workers=num_workers,
                     client_cpu_threads=client_cpu_threads,
                     client_module=client_module,
+                    img_size=img_size,
                 )
 
                 summary_row = {k: v for k, v in metrics.items() if k != "rounds_history"}

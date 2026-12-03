@@ -1100,6 +1100,7 @@ class FLOrchestratorDashboard(ctk.CTk):
         launch_sig = (
             fields["client_id"].get().strip() if "client_id" in fields else "",
             fields["dataset"].get() if "dataset" in fields else "",
+            fields["img_size"].get() if "img_size" in fields else "28x28",
             fields["strategy"].get() if "strategy" in fields else "",
             fields["partition_mode"].get() if "partition_mode" in fields else "",
             fields["model"].get() if "model" in fields else "",

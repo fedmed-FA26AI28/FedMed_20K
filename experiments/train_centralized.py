@@ -21,7 +21,13 @@ import seaborn as sns
 import numpy as np
 
 from models import get_model, set_seed, count_parameters
-from datasets.medmnist_code import get_medmnist_datasets, get_medmnist_dataloaders
+from datasets.medmnist_code import (
+    SUPPORTED_DATASETS,
+    SUPPORTED_IMAGE_SIZES,
+    get_medmnist_datasets,
+    get_medmnist_dataloaders,
+    parse_image_size,
+)
 from client.train import train
 from client.evaluate import evaluate 
 from utils.path_utils import sanitize_run_name 
@@ -311,7 +317,12 @@ def run_centralized(
     random_flip: bool = True,
     name: str = None,
     save_dir: str = None,
+    img_size: int = 28,
 ):
+    data_flag = str(dataset_name).lower().strip()
+    if data_flag not in SUPPORTED_DATASETS:
+        raise ValueError(f"Unsupported dataset '{dataset_name}'. Supported datasets: {SUPPORTED_DATASETS}")
+    resolved_img_size = parse_image_size(img_size)
     set_seed(seed)
     opt_name = str(optimizer_name).lower().strip()
     wd = float(weight_decay) if weight_decay is not None else 0.0
@@ -330,7 +341,7 @@ def run_centralized(
 
     print("Starting centralized training...")
     print(
-        f"Config ({config_source}): dataset={dataset_name}, model={model_name}, optimizer={opt_name.upper()}"
+        f"Config ({config_source}): dataset={dataset_name}, img_size={resolved_img_size}x{resolved_img_size}, model={model_name}, optimizer={opt_name.upper()}"
         + (f"(momentum={momentum})" if opt_name == "sgd" else "")
         + f", weight_decay={wd}, clip_grad_norm={clip_val}, run_name={run_name or timestamp}, seed={seed}, "
         + f"epochs={epochs}, batch_size={batch_size}, learning_rate={learning_rate}, "
@@ -340,13 +351,14 @@ def run_centralized(
     )
 
     # Load dataset
-    print(f"Loading {dataset_name} dataset...")
+    print(f"Loading {dataset_name} dataset ({resolved_img_size}x{resolved_img_size})...")
     train_data, val_data, test_data, num_classes = get_medmnist_datasets(
         dataset_name=dataset_name,
         download=True,
         augment=augment,
         random_crop=random_crop,
         random_flip=random_flip,
+        img_size=resolved_img_size,
     )
     train_loader, val_loader, test_loader, num_classes = get_medmnist_dataloaders(
         dataset_name=dataset_name,
@@ -354,6 +366,7 @@ def run_centralized(
         augment=augment,
         random_crop=random_crop,
         random_flip=random_flip,
+        img_size=resolved_img_size,
     )
     print(f"Number of training samples: {len(train_data)}")
     print(f"Number of validation samples: {len(val_data)}")
@@ -362,7 +375,7 @@ def run_centralized(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    model = get_model(model_name, num_classes=num_classes).to(device)
+    model = get_model(model_name, num_classes=num_classes, input_size=(resolved_img_size, resolved_img_size)).to(device)
     if opt_name == "sgd":
         optimizer = optim.SGD(model.parameters(), lr=learning_rate, momentum=momentum, weight_decay=wd)
     elif opt_name == "adamw":
@@ -469,12 +482,16 @@ def run_centralized(
     results = {
         "run_name": run_name or timestamp,
         "config_source": config_source,
+        "dataset": data_flag,
+        "img_size": resolved_img_size,
         "model": model_name,
         "optimizer": opt_name,
         "momentum": momentum,
         "weight_decay": wd,
         "seed": seed,
         "hyperparameters": {
+            "dataset": data_flag,
+            "img_size": resolved_img_size,
             "model": model_name,
             "optimizer": opt_name,
             "momentum": momentum,
@@ -494,6 +511,8 @@ def run_centralized(
             "random_flip": random_flip,
         },
         "dataset_info": {
+            "dataset": data_flag,
+            "img_size": resolved_img_size,
             "train_samples": len(train_data),
             "val_samples": len(val_data),
             "test_samples": len(test_data),
@@ -547,6 +566,9 @@ def parse_args():
         cen_cfg = {}
 
     default_dataset = cen_cfg.get("dataset", yaml_cfg.get("dataset", "bloodmnist"))
+    default_img_size = parse_image_size(
+        cen_cfg.get("img_size", cen_cfg.get("image_size", yaml_cfg.get("img_size", yaml_cfg.get("image_size", 28))))
+    )
     default_epochs = cen_cfg.get("epochs", yaml_cfg.get("centralized_epochs", 100))
     default_batch_size = cen_cfg.get("batch_size", yaml_cfg.get("centralized_batch_size", 32))
     default_lr = cen_cfg.get("learning_rate", yaml_cfg.get("centralized_learning_rate", yaml_cfg.get("learning_rate", 0.001)))
@@ -575,7 +597,9 @@ def parse_args():
     parser.add_argument("--output_dir", "--save_dir", dest="save_dir", type=str, default=None,
                         help="Explicit directory path to save centralized artifacts (overrides default results/centralized/<name>).")
     parser.add_argument("--dataset", type=str, default=default_dataset,
-                        help=f"Dataset name (e.g. 'bloodmnist', 'pathmnist', 'organamnist', 'dermamnist') (default: {default_dataset}).")
+                        help=f"Dataset name (e.g. 'bloodmnist', 'pathmnist', 'organamnist') (default: {default_dataset}).")
+    parser.add_argument("--img_size", "--image_size", dest="img_size", type=int, choices=list(SUPPORTED_IMAGE_SIZES), default=default_img_size,
+                        help=f"MedMNIST image resolution (28, 64, 128, 224) (default: {default_img_size}).")
     parser.add_argument("--model", type=str, default=default_model, choices=["baseline", "paper", "classic_cnn", "baseline_bn", "baselinecnn_bn", "classic_bn"],
                         help=f"Model architecture (default: {default_model}).")
     parser.add_argument("--optimizer", type=str, default=default_optimizer, choices=["adam", "sgd", "adamw"],
@@ -638,4 +662,5 @@ if __name__ == "__main__":
         random_flip=args.random_flip,
         name=args.name,
         save_dir=args.save_dir,
+        img_size=args.img_size,
     )

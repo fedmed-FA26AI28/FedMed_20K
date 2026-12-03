@@ -7,11 +7,13 @@ from typing import Callable, Optional, Dict, Any, List
 from gui.config_manager import (
     PROJECT_ROOT,
     DATASETS,
+    IMAGE_SIZES,
     STRATEGIES,
     MODELS,
     LR_MODES,
     OPTIMIZERS,
     PARTITION_MODES,
+    parse_image_size,
 )
 from gui.components.advanced_config_dialog import (
     DEFAULT_SERVER_ADVANCED,
@@ -101,7 +103,7 @@ class ServerTab(ctk.CTkFrame):
             widget.pack(side="right", fill="x", expand=True, padx=(0, 4))
             return widget
 
-        # 1. Dataset
+        # 1. Dataset & Image Size
         self.fields["dataset"] = add_field(
             "Dataset:",
             ctk.CTkComboBox,
@@ -110,6 +112,15 @@ class ServerTab(ctk.CTkFrame):
             font=ctk.CTkFont(size=11),
         )
         self.fields["dataset"].set("pathmnist")
+
+        self.fields["img_size"] = add_field(
+            "Image Size:",
+            ctk.CTkComboBox,
+            values=IMAGE_SIZES,
+            height=28,
+            font=ctk.CTkFont(size=11),
+        )
+        self.fields["img_size"].set("28x28")
 
         # 2. Strategy
         self.fields["strategy"] = add_field(
@@ -415,6 +426,7 @@ class ServerTab(ctk.CTkFrame):
 
         cmd = [python_exe, "-u", "-m", "experiments.run_simulation"]
         cmd.extend(["--datasets", *(DATASETS if ds_val == "All Datasets" else [ds_val])])
+        cmd.extend(["--img_size", str(parse_image_size(self.fields["img_size"].get()))])
         cmd.extend(["--strategies", *(STRATEGIES if st_val == "All Strategies" else [st_val])])
         cmd.extend(["--partitions", *(PARTITION_MODES if pt_val == "All Partitions" else [pt_val])])
         cmd.extend([
@@ -500,6 +512,7 @@ class ServerTab(ctk.CTkFrame):
             "-m",
             "server.server",
             "--dataset", self.fields["dataset"].get(),
+            "--img_size", str(parse_image_size(self.fields["img_size"].get())),
             "--strategy", self.fields["strategy"].get(),
             "--model", self.fields["model"].get(),
             "--optimizer", self.fields["optimizer"].get(),
