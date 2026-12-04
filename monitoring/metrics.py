@@ -2171,118 +2171,22 @@ class FLMetricsRecorder:
         # 5. fl_summary_card.png (Visual Dashboard Card)
         # -------------------------------------------------------------
         try:
-            fig, ax = plt.subplots(figsize=(10, 15.5))
-            ax.axis("off")
-
-            # Colors
             c_header = "#1b2838"
             c_sec_a = "#1f4e78"
             c_sec_b = "#2e75b6"
             c_row_light = "#f2f7fb"
             c_row_dark = "#ffffff"
 
-            y = 0.985
-
-            def draw_sec_header(ax, y_pos, title, col):
-                ax.add_patch(
-                    patches.Rectangle(
-                        (0, y_pos - 0.026),
-                        1,
-                        0.030,
-                        transform=ax.transAxes,
-                        color=col,
-                        zorder=2,
-                    )
-                )
-                ax.text(
-                    0.5,
-                    y_pos - 0.010,
-                    title,
-                    transform=ax.transAxes,
-                    ha="center",
-                    va="center",
-                    fontsize=11.5,
-                    fontweight="bold",
-                    color="white",
-                    zorder=3,
-                )
-                return y_pos - 0.030
-
-            def draw_entry(ax, y_pos, label, value, bg_col):
-                ax.add_patch(
-                    patches.Rectangle(
-                        (0, y_pos - 0.022),
-                        1,
-                        0.024,
-                        transform=ax.transAxes,
-                        color=bg_col,
-                        zorder=2,
-                    )
-                )
-                ax.text(
-                    0.04,
-                    y_pos - 0.011,
-                    label,
-                    transform=ax.transAxes,
-                    ha="left",
-                    va="center",
-                    fontsize=10.0,
-                    color="#2c3e50",
-                    fontweight="bold",
-                    zorder=3,
-                )
-                ax.text(
-                    0.96,
-                    y_pos - 0.011,
-                    str(value),
-                    transform=ax.transAxes,
-                    ha="right",
-                    va="center",
-                    fontsize=10.0,
-                    color="#1a252f",
-                    zorder=3,
-                )
-                return y_pos - 0.024
-
-            # Main Card Header
-            ax.add_patch(
-                patches.Rectangle(
-                    (0, y - 0.045), 1, 0.052, transform=ax.transAxes, color=c_header, zorder=2
-                )
-            )
-            ax.text(
-                0.5,
-                y - 0.021,
-                "FedMedAI — Federated Training Summary Card",
-                transform=ax.transAxes,
-                ha="center",
-                va="center",
-                fontsize=13.5,
-                fontweight="bold",
-                color="white",
-                zorder=3,
-            )
-            y -= 0.056
-
             # Section 1: Experiment & Model Setup
-            y = draw_sec_header(ax, y, "1. EXPERIMENT & MODEL SETUP", c_sec_a)
-            r_idx = 0
-
-            def next_bg():
-                nonlocal r_idx
-                bg = c_row_light if r_idx % 2 == 0 else c_row_dark
-                r_idx += 1
-                return bg
-
-            y = draw_entry(ax, y, "Strategy Algorithm", self.strategy_name.upper(), next_bg())
+            sec1_rows: List[Tuple[str, str]] = [
+                ("Strategy Algorithm", self.strategy_name.upper()),
+            ]
             if self.proximal_mu is not None:
-                y = draw_entry(ax, y, "FedProx Proximal Mu (μ)", str(self.proximal_mu), next_bg())
+                sec1_rows.append(("FedProx Proximal Mu (μ)", str(self.proximal_mu)))
 
-            # Model Architecture info
             m_name_disp = (self.model_name or "BASELINE_BN").upper()
-            y = draw_entry(ax, y, "Model Architecture", m_name_disp, next_bg())
+            sec1_rows.append(("Model Architecture", m_name_disp))
 
-            # Total Parameters
             if self.total_parameters is not None:
                 tr_info = f" (Trainable: {self.trainable_parameters:,})" if self.trainable_parameters is not None else ""
                 if self.total_parameters >= 1_000_000:
@@ -2293,46 +2197,42 @@ class FLMetricsRecorder:
                     param_str = f"{self.total_parameters:,}{tr_info}"
             else:
                 param_str = "N/A"
-            y = draw_entry(ax, y, "Total Model Parameters", param_str, next_bg())
+            sec1_rows.append(("Total Model Parameters", param_str))
 
-            # Model Weight Payload & Checkpoint File Size
             if self.model_weight_size_kb is not None:
                 weight_str = f"{self.model_weight_size_kb:.2f} KB ({self.model_weight_size_kb/1024.0:.3f} MB)"
             else:
                 weight_str = "N/A"
-            y = draw_entry(ax, y, "Model Weights (In-Memory Payload)", weight_str, next_bg())
+            sec1_rows.append(("Model Weights (In-Memory Payload)", weight_str))
 
             if self.model_file_size_kb is not None:
                 file_str = f"{self.model_file_size_kb:.2f} KB ({self.model_file_size_kb/1024.0:.3f} MB)"
             else:
                 file_str = weight_str
-            y = draw_entry(ax, y, "Model Checkpoint File (.pth)", file_str, next_bg())
+            sec1_rows.append(("Model Checkpoint File (.pth)", file_str))
 
-            y = draw_entry(ax, y, "Total Rounds Completed", str(len(self.round_records)), next_bg())
-            y = draw_entry(ax, y, "Active Clients Reporting", str(len(client_ids)), next_bg())
+            sec1_rows.append(("Total Rounds Completed", str(len(self.round_records))))
+            sec1_rows.append(("Active Clients Reporting", str(len(client_ids))))
             device_types = sorted(list(set(c["device_type"] for c in self.client_records)))
-            y = draw_entry(ax, y, "Device Classes Present", ", ".join(device_types) if device_types else "N/A", next_bg())
-            y -= 0.010
+            sec1_rows.append(("Device Classes Present", ", ".join(device_types) if device_types else "N/A"))
 
-            # Section 2: Model Performance & Benchmark Metrics
-            y = draw_sec_header(ax, y, "2. MODEL PERFORMANCE & ACCURACY", c_sec_b)
-            r_idx = 0
+            # Section 2: Model Performance & Classification Metrics
+            sec2_rows: List[Tuple[str, str]] = []
 
-            # BMCTA, BMCTA Loss, and BTA (Client Distributed Evaluation)
             if self.local_test_enabled or self.bmcta_round > 0 or self.bta_round > 0:
                 bmcta_disp = (
                     f"{self.bmcta*100:.2f}% (Round {self.bmcta_round})"
                     if self.bmcta_round > 0
                     else "N/A"
                 )
-                y = draw_entry(ax, y, "BMCTA (Best Mean Client Test Acc)", bmcta_disp, next_bg())
+                sec2_rows.append(("BMCTA (Best Mean Client Test Acc)", bmcta_disp))
 
                 bmcta_loss_disp = (
                     f"{self.bmcta_loss:.4f} (Round {self.bmcta_round})"
                     if self.bmcta_loss is not None
                     else "N/A"
                 )
-                y = draw_entry(ax, y, "BMCTA Loss (Mean Client Eval Loss)", bmcta_loss_disp, next_bg())
+                sec2_rows.append(("BMCTA Loss (Mean Client Eval Loss)", bmcta_loss_disp))
 
                 final_c_test_acc = (
                     f"{self.round_records[-1]['mcta']*100:.2f}%"
@@ -2344,24 +2244,40 @@ class FLMetricsRecorder:
                     if self.round_records and self.round_records[-1].get("mctl") is not None
                     else "N/A"
                 )
-                y = draw_entry(ax, y, "Final Client Test Accuracy (MCTA)", final_c_test_acc, next_bg())
-                y = draw_entry(ax, y, "Final Client Test Loss (MCTL)", final_c_test_loss, next_bg())
+                sec2_rows.append(("Final Client Test Accuracy (MCTA)", final_c_test_acc))
+                sec2_rows.append(("Final Client Test Loss (MCTL)", final_c_test_loss))
 
                 bta_disp = (
                     f"{self.bta*100:.2f}% (Round {self.bta_round})"
                     if self.bta_round > 0
                     else "N/A"
                 )
-                y = draw_entry(ax, y, "BTA (Best Client Combined Acc - WCTA)", bta_disp, next_bg())
+                sec2_rows.append(("BTA (Best Client Combined Acc - WCTA)", bta_disp))
 
                 bta_loss_disp = (
                     f"{self.bta_loss:.4f} (Round {self.bta_round})"
                     if self.bta_loss is not None
                     else "N/A"
                 )
-                y = draw_entry(ax, y, "BTA Loss (Combined Client Eval Loss)", bta_loss_disp, next_bg())
+                sec2_rows.append(("BTA Loss (Combined Client Eval Loss)", bta_loss_disp))
 
-            # Global Server Evaluation (strictly server-side global test set)
+                if self.bta_classification_report is not None:
+                    bta_rep = self.bta_classification_report
+                    sec2_rows.append(("BTA Precision (Macro)", f"{bta_rep['precision']:.4f} ({bta_rep['precision']*100:.2f}%)"))
+                    sec2_rows.append(("BTA Recall (Macro)", f"{bta_rep['recall']:.4f} ({bta_rep['recall']*100:.2f}%)"))
+                    sec2_rows.append(("BTA F1-Score (Macro)", f"{bta_rep['f1_score']:.4f} ({bta_rep['f1_score']*100:.2f}%)"))
+                    if "balanced_accuracy" in bta_rep:
+                        sec2_rows.append(("BTA Balanced Accuracy", f"{bta_rep['balanced_accuracy']*100:.2f}%"))
+                    if "weighted_f1" in bta_rep:
+                        sec2_rows.append(("BTA Weighted F1-Score", f"{bta_rep['weighted_f1']:.4f} ({bta_rep['weighted_f1']*100:.2f}%)"))
+
+                if self.final_classification_report is not None:
+                    fin_rep = self.final_classification_report
+                    sec2_rows.append((
+                        "Final Client P / R / F1 (Macro)",
+                        f"{fin_rep['precision']:.4f} / {fin_rep['recall']:.4f} / {fin_rep['f1_score']:.4f}",
+                    ))
+
             if self.best_eval_round == 0:
                 best_eval_acc = "Disabled (--no-server_eval)"
                 final_eval_acc = "Disabled (--no-server_eval)"
@@ -2389,10 +2305,27 @@ class FLMetricsRecorder:
                     else "N/A"
                 )
 
-            y = draw_entry(ax, y, "Best Global Test Accuracy", best_eval_acc, next_bg())
-            y = draw_entry(ax, y, "Best Global Test Loss (Eval Loss)", best_eval_loss, next_bg())
-            y = draw_entry(ax, y, "Final Global Test Accuracy", final_eval_acc, next_bg())
-            y = draw_entry(ax, y, "Final Global Test Loss (Eval Loss)", final_eval_loss, next_bg())
+            sec2_rows.append(("Best Global Test Accuracy", best_eval_acc))
+            sec2_rows.append(("Best Global Test Loss (Eval Loss)", best_eval_loss))
+            sec2_rows.append(("Final Global Test Accuracy", final_eval_acc))
+            sec2_rows.append(("Final Global Test Loss (Eval Loss)", final_eval_loss))
+
+            if self.best_global_classification_report is not None:
+                g_rep = self.best_global_classification_report
+                sec2_rows.append(("Best Global Precision (Macro)", f"{g_rep['precision']:.4f} ({g_rep['precision']*100:.2f}%)"))
+                sec2_rows.append(("Best Global Recall (Macro)", f"{g_rep['recall']:.4f} ({g_rep['recall']*100:.2f}%)"))
+                sec2_rows.append(("Best Global F1-Score (Macro)", f"{g_rep['f1_score']:.4f} ({g_rep['f1_score']*100:.2f}%)"))
+                if "balanced_accuracy" in g_rep:
+                    sec2_rows.append(("Best Global Balanced Accuracy", f"{g_rep['balanced_accuracy']*100:.2f}%"))
+                if "weighted_f1" in g_rep:
+                    sec2_rows.append(("Best Global Weighted F1-Score", f"{g_rep['weighted_f1']:.4f} ({g_rep['weighted_f1']*100:.2f}%)"))
+
+            if self.final_global_classification_report is not None:
+                fg_rep = self.final_global_classification_report
+                sec2_rows.append((
+                    "Final Global P / R / F1 (Macro)",
+                    f"{fg_rep['precision']:.4f} / {fg_rep['recall']:.4f} / {fg_rep['f1_score']:.4f}",
+                ))
 
             final_train_acc = (
                 f"{self.round_records[-1]['train_accuracy_avg']*100:.2f}%"
@@ -2404,13 +2337,10 @@ class FLMetricsRecorder:
                 if self.round_records
                 else "N/A"
             )
-            y = draw_entry(ax, y, "Final Client Train Accuracy (Avg)", final_train_acc, next_bg())
-            y = draw_entry(ax, y, "Final Client Train Loss (Avg)", final_train_loss, next_bg())
-            y -= 0.010
+            sec2_rows.append(("Final Client Train Accuracy (Avg)", final_train_acc))
+            sec2_rows.append(("Final Client Train Loss (Avg)", final_train_loss))
 
             # Section 3: Time & System Heterogeneity
-            y = draw_sec_header(ax, y, "3. SYSTEM TIMING & HETEROGENEITY", "#2d7f5e")
-            r_idx = 0
             total_wall_time = (
                 self.round_records[-1]["total_elapsed_seconds"]
                 if self.round_records
@@ -2424,29 +2354,15 @@ class FLMetricsRecorder:
                 (total_straggler / total_wall_time * 100) if total_wall_time > 0 else 0.0
             )
 
-            y = draw_entry(
-                ax,
-                y,
-                "Total Wall-Clock Time",
-                f"{total_wall_time:.1f}s ({total_wall_time/60:.2f} min)",
-                next_bg(),
-            )
-            y = draw_entry(
-                ax,
-                y,
-                "Average Round Duration",
-                f"{avg_r_time:.2f}s (Min: {min(round_times):.1f}s, Max: {max(round_times):.1f}s)" if round_times else "0.0s",
-                next_bg(),
-            )
-            y = draw_entry(
-                ax,
-                y,
-                "Total Straggler Latency Penalty",
-                f"{total_straggler:.1f}s ({straggler_pct:.1f}% of wall time)",
-                next_bg(),
-            )
+            sec3_rows: List[Tuple[str, str]] = [
+                ("Total Wall-Clock Time", f"{total_wall_time:.1f}s ({total_wall_time/60:.2f} min)"),
+                (
+                    "Average Round Duration",
+                    f"{avg_r_time:.2f}s (Min: {min(round_times):.1f}s, Max: {max(round_times):.1f}s)" if round_times else "0.0s",
+                ),
+                ("Total Straggler Latency Penalty", f"{total_straggler:.1f}s ({straggler_pct:.1f}% of wall time)"),
+            ]
 
-            # Per client compute speeds
             c_avg_times = [
                 (
                     cid,
@@ -2463,78 +2379,142 @@ class FLMetricsRecorder:
             if c_avg_times:
                 fastest_c = min(c_avg_times, key=lambda x: x[1])
                 slowest_c = max(c_avg_times, key=lambda x: x[1])
-                y = draw_entry(
-                    ax,
-                    y,
-                    "Fastest Client Compute (Avg)",
-                    f"Client {fastest_c[0]}: {fastest_c[1]:.2f}s / round",
-                    next_bg(),
-                )
-                y = draw_entry(
-                    ax,
-                    y,
-                    "Slowest Client Compute (Avg)",
-                    f"Client {slowest_c[0]}: {slowest_c[1]:.2f}s / round",
-                    next_bg(),
-                )
                 speedup = slowest_c[1] / max(0.001, fastest_c[1])
-                y = draw_entry(
-                    ax, y, "Compute Disparity Ratio", f"{speedup:.2f}x speed gap", next_bg()
-                )
-            y -= 0.010
+                sec3_rows.append(("Fastest Client Compute (Avg)", f"Client {fastest_c[0]}: {fastest_c[1]:.2f}s / round"))
+                sec3_rows.append(("Slowest Client Compute (Avg)", f"Client {slowest_c[0]}: {slowest_c[1]:.2f}s / round"))
+                sec3_rows.append(("Compute Disparity Ratio", f"{speedup:.2f}x speed gap"))
 
             # Section 4: Communication & Artifacts
-            y = draw_sec_header(ax, y, "4. COMMUNICATION & ARTIFACTS", "#8e44ad")
-            r_idx = 0
             total_comm_kb = sum(r["total_weight_size_kb"] for r in self.round_records)
             per_client_up = (
                 f"{self.model_weight_size_kb:.2f} KB / round"
                 if self.model_weight_size_kb is not None
                 else "N/A"
             )
-            y = draw_entry(ax, y, "Model Weight Upload per Client", per_client_up, next_bg())
-            y = draw_entry(
-                ax,
-                y,
-                "Total Client Upload Data",
-                f"{total_comm_kb/1024:.2f} MB ({total_comm_kb:.0f} KB)",
-                next_bg(),
-            )
+            sec4_rows: List[Tuple[str, str]] = [
+                ("Model Weight Upload per Client", per_client_up),
+                ("Total Client Upload Data", f"{total_comm_kb/1024:.2f} MB ({total_comm_kb:.0f} KB)"),
+            ]
 
             all_pings = [c["ping_ms"] for c in self.client_records if c.get("ping_ms") is not None]
             if all_pings:
                 avg_p = float(np.mean(all_pings))
                 min_p = float(np.min(all_pings))
                 max_p = float(np.max(all_pings))
-                y = draw_entry(
-                    ax,
-                    y,
+                sec4_rows.append((
                     "Client-to-Server Ping (Avg)",
                     f"{avg_p:.2f} ms (Min: {min_p:.2f} ms, Max: {max_p:.2f} ms)",
-                    next_bg(),
-                )
+                ))
 
-            y = draw_entry(
-                ax,
-                y,
-                "Output Data Formats",
-                "3 CSV tables (Client, Epoch, Round) + fl_results.json",
-                next_bg(),
+            sec4_rows.extend([
+                ("Output Data Formats", "3 CSV tables (Client, Epoch, Round) + fl_results.json"),
+                ("Comparison Visualizations", "5 publication-quality PNG charts + Summary Card"),
+            ])
+
+            sections = [
+                ("1. EXPERIMENT & MODEL SETUP", c_sec_a, sec1_rows),
+                ("2. MODEL PERFORMANCE & CLASSIFICATION METRICS", c_sec_b, sec2_rows),
+                ("3. SYSTEM TIMING & HETEROGENEITY", "#2d7f5e", sec3_rows),
+                ("4. COMMUNICATION & ARTIFACTS", "#8e44ad", sec4_rows),
+            ]
+
+            title_h = 0.72
+            title_gap = 0.14
+            sec_header_h = 0.44
+            row_h = 0.34
+            sec_gap = 0.18
+            top_pad = 0.16
+            bottom_pad = 0.42
+            total_h = (
+                top_pad
+                + title_h
+                + title_gap
+                + sum(sec_header_h + len(rows) * row_h + sec_gap for _, _, rows in sections)
+                + bottom_pad
             )
-            y = draw_entry(
-                ax,
-                y,
-                "Comparison Visualizations",
-                "5 publication-quality PNG charts + Summary Card",
-                next_bg(),
+
+            fig, ax = plt.subplots(figsize=(10.5, total_h))
+            ax.set_xlim(0.0, 1.0)
+            ax.set_ylim(0.0, total_h)
+            ax.axis("off")
+
+            y = total_h - top_pad
+
+            # Main Card Header
+            ax.add_patch(
+                patches.Rectangle(
+                    (0.0, y - title_h), 1.0, title_h, color=c_header, zorder=2
+                )
             )
+            ax.text(
+                0.5,
+                y - title_h * 0.5,
+                "FedMedAI — Federated Training Summary Card",
+                ha="center",
+                va="center",
+                fontsize=13.5,
+                fontweight="bold",
+                color="white",
+                zorder=3,
+            )
+            y -= (title_h + title_gap)
+
+            for sec_title, sec_col, rows in sections:
+                ax.add_patch(
+                    patches.Rectangle(
+                        (0.0, y - sec_header_h), 1.0, sec_header_h, color=sec_col, zorder=2
+                    )
+                )
+                ax.text(
+                    0.5,
+                    y - sec_header_h * 0.5,
+                    sec_title,
+                    ha="center",
+                    va="center",
+                    fontsize=11.5,
+                    fontweight="bold",
+                    color="white",
+                    zorder=3,
+                )
+                y -= sec_header_h
+
+                for idx, (label, value) in enumerate(rows):
+                    bg_col = c_row_light if idx % 2 == 0 else c_row_dark
+                    ax.add_patch(
+                        patches.Rectangle(
+                            (0.0, y - row_h), 1.0, row_h, color=bg_col, zorder=2
+                        )
+                    )
+                    ax.text(
+                        0.04,
+                        y - row_h * 0.5,
+                        label,
+                        ha="left",
+                        va="center",
+                        fontsize=10.0,
+                        color="#2c3e50",
+                        fontweight="bold",
+                        zorder=3,
+                    )
+                    ax.text(
+                        0.96,
+                        y - row_h * 0.5,
+                        str(value),
+                        ha="right",
+                        va="center",
+                        fontsize=10.0,
+                        color="#1a252f",
+                        zorder=3,
+                    )
+                    y -= row_h
+
+                y -= sec_gap
 
             # Footer
             ax.text(
                 0.5,
-                0.015,
+                bottom_pad * 0.45,
                 f"Generated by FedMedAI Monitoring • {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-                transform=ax.transAxes,
                 ha="center",
                 va="center",
                 fontsize=8.5,
@@ -2580,7 +2560,6 @@ class FLMetricsRecorder:
                 cm_override=self.bta_confusion_matrix,
                 report_override=self.bta_classification_report,
                 filename="confusion_matrix.png",
-                title_suffix=f"BTA Round {bta_rnd}",
             )
             if cm_p:
                 emitted.append(cm_p)
@@ -2607,7 +2586,6 @@ class FLMetricsRecorder:
                 cm_override=self.best_global_confusion_matrix,
                 report_override=self.best_global_classification_report,
                 filename=cm_filename,
-                title_suffix=f"Best Global Round {gl_rnd}",
             )
             if cm_p:
                 emitted.append(cm_p)
@@ -2662,8 +2640,6 @@ class FLMetricsRecorder:
             num_classes = int(cm.shape[0])
             report = report_override or self.bta_classification_report or compute_metrics_from_confusion_matrix(cm)
             class_names = [self._short_label(n) for n in self._get_bta_class_names(num_classes, report_override=report)]
-            bta_rnd = report.get("round", self.bta_round)
-            resolved_suffix = title_suffix or f"BTA Round {bta_rnd}"
 
             row_sums = cm.sum(axis=1, keepdims=True)
             cm_norm = np.divide(
@@ -2678,12 +2654,22 @@ class FLMetricsRecorder:
             im = ax.imshow(cm_norm, interpolation="nearest", cmap="Blues", vmin=0.0, vmax=1.0)
             cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
             cbar.set_label("Row-Normalized Recall", fontsize=10)
+            cbar.ax.grid(False)
 
             ticks = np.arange(num_classes)
             ax.set_xticks(ticks)
             ax.set_yticks(ticks)
             ax.set_xticklabels(class_names, rotation=40, ha="right", fontsize=9)
             ax.set_yticklabels(class_names, fontsize=9)
+
+            # Place grid lines on cell borders (half-integers) instead of cell centers
+            ax.grid(False)
+            if num_classes > 1:
+                minor_ticks = np.arange(0.5, num_classes - 0.5, 1.0)
+                ax.set_xticks(minor_ticks, minor=True)
+                ax.set_yticks(minor_ticks, minor=True)
+                ax.grid(which="minor", color="#d1d5db", linestyle="-", linewidth=0.7)
+            ax.tick_params(which="minor", bottom=False, left=False)
 
             font_sz = 8 if num_classes <= 10 else 6.5
             for i in range(num_classes):
@@ -2699,9 +2685,11 @@ class FLMetricsRecorder:
                     )
 
             ds_part = f" | {self.dataset_name.upper()}" if self.dataset_name else ""
+            title_str = f"{self.strategy_name.upper()}{ds_part} — Confusion Matrix"
+            if title_suffix:
+                title_str = f"{title_str} ({title_suffix})"
             ax.set_title(
-                f"{self.strategy_name.upper()}{ds_part} — Confusion Matrix ({resolved_suffix})\n"
-                f"Acc: {report['accuracy']*100:.2f}% | Macro F1: {report['f1_score']:.4f} | N={report['total_samples']:,}",
+                title_str,
                 fontsize=12,
                 fontweight="bold",
                 pad=12,
