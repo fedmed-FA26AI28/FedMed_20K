@@ -42,11 +42,11 @@ class BaselineBN(nn.Module):
         self.relu2 = nn.ReLU()
         self.pool2 = nn.MaxPool2d(kernel_size=2, stride=2)
 
-        # Compute flattened dimension dynamically based on input size
+        # Compute flattened dimension dynamically based on input size (without mutating BN stats)
         with torch.no_grad():
             dummy = torch.zeros(1, in_channels, input_size[0], input_size[1])
-            x = self.pool1(self.relu1(self.bn1(self.conv1(dummy))))
-            x = self.pool2(self.relu2(self.bn2(self.conv2(x))))
+            x = self.pool1(self.relu1(self.conv1(dummy)))
+            x = self.pool2(self.relu2(self.conv2(x)))
             flattened_dim = x.view(1, -1).size(1)
 
         self.flattened_dim = flattened_dim

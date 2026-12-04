@@ -4,17 +4,20 @@
 # ==============================================================================
 # Quick Configuration Options:
 # ------------------------------------------------------------------------------
-# 1. Edit the variables directly below in this file (lines 20-65)
+# 1. Edit the variables directly below in this file (lines 53-153)
 # 2. Or pass as positional CLI arguments when invoking:
-#      ./test.sh "<strategy1>..." <model> "<dataset1>..." [partitions] [custom_base_name]
+#      ./test.sh "<strategy1>..." <model> "<dataset1>..." [partitions] [custom_base_name] [--img_size <28|64|128|224>]
 #      e.g.: ./test.sh fedavg baseline organamnist
 #      e.g.: ./test.sh fedavg baseline organamnist dirichlet
 #      e.g.: ./test.sh fedavg baseline organamnist dirichlet_0.3
 #      e.g.: ./test.sh fedavg baseline organamnist "practical dirichlet_0.3"
 #      e.g.: ./test.sh "fedavg fedprox" baseline "organamnist pathmnist" dirichlet
 #      e.g.: ./test.sh fedbns baseline_bn organamnist,pathmnist practical
+#      e.g.: ./test.sh fedbns mobilenet_v3_small pathmnist practical --img_size 64
+#      e.g.: ./test.sh fedbns mobilenet_v3_small bloodmnist dirichlet_0.3 --img_size 224
 # 3. Or pass via environment variables:
 #      PARTITION=dirichlet ./test.sh
+#      IMG_SIZE=224 ./test.sh fedbns mobilenet_v3_small pathmnist practical
 #      PARTITIONS="practical dirichlet_0.3" STRATEGIES="fedavg fedprox" ./test.sh
 # ==============================================================================
 
@@ -23,11 +26,35 @@ set -eo pipefail
 # ─── QUICK CHANGE PARAMETERS ──────────────────────────────────────────────────
 # Default values can be edited here, or overridden via CLI arguments:
 
+# Parse optional --img_size / --image_size flag anywhere in arguments while preserving positional $1..$5
+IMG_SIZE_CLI=""
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --img_size|--image_size|--img-size)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: $1 requires a value (28, 64, 128, or 224)." >&2
+                exit 1
+            fi
+            IMG_SIZE_CLI="$2"
+            shift 2
+            ;;
+        --img_size=*|--image_size=*|--img-size=*)
+            IMG_SIZE_CLI="${1#*=}"
+            shift
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
 # Strategies: edit DEFAULT_STRATEGIES below or pass via CLI $1 / env STRATEGIES / env STRATEGY.
 # Supports space-separated ("fedavg fedprox") or comma-separated ("fedavg,fedprox"):
 DEFAULT_STRATEGIES=(fedavg)
 
-RAW_STRATEGIES="${1:-${STRATEGIES:-${STRATEGY:-}}}"
+RAW_STRATEGIES="${POSITIONAL[0]:-${STRATEGIES:-${STRATEGY:-}}}"
 if [ -n "$RAW_STRATEGIES" ]; then
     CLEAN_STRATEGIES="${RAW_STRATEGIES//,/ }"
     read -r -a STRATEGIES <<< "$CLEAN_STRATEGIES"
@@ -37,13 +64,13 @@ fi
 
 TOTAL_STRATEGIES=${#STRATEGIES[@]}
 
-MODEL="${2:-${MODEL:-baseline}}"            # baseline | baseline_bn
+MODEL="${POSITIONAL[1]:-${MODEL:-baseline_bn}}"  # baseline | baseline_bn | mobilenet_v3_small
 
 # Datasets: edit DEFAULT_DATASETS below or pass via CLI $3 / env DATASETS / env DATASET.
 # Supports space-separated ("organamnist pathmnist") or comma-separated ("organamnist,pathmnist"):
 DEFAULT_DATASETS=(organamnist)
 
-RAW_DATASETS="${3:-${DATASETS:-${DATASET:-}}}"
+RAW_DATASETS="${POSITIONAL[2]:-${DATASETS:-${DATASET:-}}}"
 if [ -n "$RAW_DATASETS" ]; then
     CLEAN_DATASETS="${RAW_DATASETS//,/ }"
     read -r -a DATASETS <<< "$CLEAN_DATASETS"
@@ -64,8 +91,8 @@ TOTAL_DATASETS=${#DATASETS[@]}
 DEFAULT_PARTITIONS=(practical)
 
 # Smart detection of CLI $4 and $5 between Partitions and Custom Base Name:
-ARG4="${4:-}"
-ARG5="${5:-}"
+ARG4="${POSITIONAL[3]:-}"
+ARG5="${POSITIONAL[4]:-}"
 
 RAW_PARTITIONS="${PARTITIONS:-${PARTITION:-}}"
 CUSTOM_BASE_NAME="${BASE_NAME:-}"
@@ -110,18 +137,19 @@ done
 TOTAL_PARTITIONS=${#PARTITIONS[@]}
 
 # Training Hyperparameters (can also be overridden via environment variables):
-IMG_SIZE="${IMG_SIZE:-28}"
+IMG_SIZE="${IMG_SIZE_CLI:-${IMG_SIZE:-28}}"
 ROUNDS="${ROUNDS:-80}"
 BATCH_SIZE="${BATCH_SIZE:-256}"
 LR="${LR:-0.01}"
 MOMENTUM="${MOMENTUM:-0.9}"
+WEIGHT_DECAY="${WEIGHT_DECAY:-1e-4}"
 OPTIMIZER="${OPTIMIZER:-sgd}"
 LR_MODE="${LR_MODE:-fixed}"
 TIMEOUT="${TIMEOUT:-0}"
 PROXIMAL_MU="${PROXIMAL_MU:-}"
 
-# List of random seeds for the sequential runs (default: 5 runs per config)
-SEEDS=(42 43 44 45 46)
+# List of random seeds for the sequential runs (default: 3 runs per config)
+SEEDS=(42 43 44)
 RUNS_PER_CONFIG=${#SEEDS[@]}
 TOTAL_ALL_RUNS=$((TOTAL_DATASETS * TOTAL_PARTITIONS * TOTAL_STRATEGIES * RUNS_PER_CONFIG))
 # ──────────────────────────────────────────────────────────────────────────────
@@ -158,7 +186,7 @@ echo "  Datasets      : ${DATASETS[*]} ($TOTAL_DATASETS dataset(s), ${IMG_SIZE}x
 echo "  Partitions    : ${PARTITIONS[*]} ($TOTAL_PARTITIONS partition(s))"
 echo "  Runs/Config   : $RUNS_PER_CONFIG (Seeds: ${SEEDS[*]})"
 echo "  Total Runs    : $TOTAL_ALL_RUNS total sequential FL experiments"
-echo "  Rounds        : $ROUNDS | Batch Size: $BATCH_SIZE | LR: $LR ($OPTIMIZER)"
+echo "  Rounds        : $ROUNDS | Batch Size: $BATCH_SIZE | LR: $LR ($OPTIMIZER, WD: $WEIGHT_DECAY)"
 echo "  Mode          : $LR_MODE"
 echo "=================================================================="
 
@@ -235,6 +263,7 @@ for d_idx in "${!DATASETS[@]}"; do
                     --optimizer "$OPTIMIZER" \
                     --learning_rate "$LR" \
                     --momentum "$MOMENTUM" \
+                    --weight_decay "$WEIGHT_DECAY" \
                     --seed "$SEED" \
                     --timeout_per_run "$TIMEOUT" \
                     --name "$RUN_NAME" \
@@ -249,9 +278,10 @@ done
 echo ""
 echo "=================================================================="
 echo "  All $TOTAL_ALL_RUNS Sequential FL Experiments Successfully Completed! "
-echo "  Datasets  : ${DATASETS[*]}"
+echo "  Datasets  : ${DATASETS[*]} (${IMG_SIZE}x${IMG_SIZE})"
 echo "  Partitions: ${PARTITIONS[*]}"
 echo "  Strategies: ${STRATEGIES[*]}"
+echo "  Model     : $MODEL"
 echo "  Runs Each : $RUNS_PER_CONFIG"
 echo "=================================================================="
 
@@ -260,7 +290,7 @@ echo "=================================================================="
 echo "  Pushing experiment results to GitHub..."
 echo "=================================================================="
 git add results/
-git commit -m "feat(benchmarks): results for ${DATASETS[*]} x ${PARTITIONS[*]} x ${STRATEGIES[*]} (${MODEL}, ${TOTAL_ALL_RUNS} runs)" || echo "No new changes to commit."
+git commit -m "feat(benchmarks): results for ${DATASETS[*]} (${IMG_SIZE}x${IMG_SIZE}) x ${PARTITIONS[*]} x ${STRATEGIES[*]} (${MODEL}, ${TOTAL_ALL_RUNS} runs)" || echo "No new changes to commit."
 CURRENT_BRANCH=$(git branch --show-current 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
 git pull --rebase origin "$CURRENT_BRANCH" || echo "[Warning] Git pull --rebase failed. Please check for conflicts."
 git push origin "$CURRENT_BRANCH" || echo "[Warning] Git push failed. Please push manually from the VM."

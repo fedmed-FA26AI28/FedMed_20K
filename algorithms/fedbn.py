@@ -10,10 +10,12 @@ layers (such as Conv2d and Linear weights and biases) are communicated and
 aggregated on the server.
 """
 
+import json
 from logging import INFO, WARNING
 from typing import Dict, List, Optional, Tuple, Union, Any
 
 import numpy as np
+import torch
 import torch.nn as nn
 from flwr.common import (
     FitRes,
@@ -25,13 +27,148 @@ from flwr.common import (
 from flwr.common.logger import log
 from flwr.server.client_proxy import ClientProxy
 
-from algorithms.base import (
-    FedStrategyBase,
-    _format_device_details,
-    _weighted_average_metrics,
-)
-from models.utils import get_bn_mask
+from algorithms.base import FedStrategyBase
+from models.utils import get_bn_mask, get_parameters
 from monitoring.metrics import FLMetricsRecorder
+
+
+def _default_fedbn_eval_metrics_aggregation(
+    eval_metrics: List[Tuple[int, Dict[str, Scalar]]],
+) -> Dict[str, Scalar]:
+    """Fallback weighted average accuracy aggregator when caller omits evaluate_metrics_aggregation_fn."""
+    total_examples = sum(n for n, _ in eval_metrics if n > 0)
+    if total_examples <= 0:
+        return {}
+    weighted_acc = 0.0
+    for n, m in eval_metrics:
+        if n <= 0:
+            continue
+        if "accuracy" in m:
+            acc = float(m["accuracy"])
+        elif "confusion_matrix_json" in m:
+            try:
+                cm = np.asarray(json.loads(str(m["confusion_matrix_json"])), dtype=np.int64)
+                s = int(cm.sum())
+                acc = float(np.trace(cm) / s) if s > 0 else 0.0
+            except Exception:
+                acc = 0.0
+        else:
+            acc = 0.0
+        weighted_acc += n * acc
+    return {"accuracy": float(weighted_acc / total_examples)}
+
+
+def _resolve_client_cid(proxy: ClientProxy, fit_res: FitRes) -> str:
+    """Resolve canonical string client ID from fit metrics or Flower proxy."""
+    raw_cid = (fit_res.metrics or {}).get("client_id", getattr(proxy, "cid", "unknown"))
+    try:
+        return str(int(raw_cid))
+    except (TypeError, ValueError):
+        return str(raw_cid)
+
+
+def _cache_client_bn_states(
+    results: List[Tuple[ClientProxy, FitRes]],
+    bn_key_indices: List[Tuple[int, str]],
+    num_layers: int,
+    target_store: Dict[str, Dict[str, torch.Tensor]],
+) -> None:
+    """Cache latest per-client local BN states on server when the model has BN layers."""
+    if not bn_key_indices:
+        return
+    for proxy, fit_res in results:
+        c_arrays = parameters_to_ndarrays(fit_res.parameters)
+        if any(np.isnan(a).any() or np.isinf(a).any() for a in c_arrays):
+            continue
+        y_i = c_arrays[:num_layers]
+        bn_state = {
+            k: torch.as_tensor(np.copy(y_i[idx])).cpu()
+            for idx, k in bn_key_indices
+            if idx < len(y_i)
+        }
+        if bn_state:
+            cid = _resolve_client_cid(proxy, fit_res)
+            target_store[cid] = bn_state
+
+
+def _accumulate_eval_confusion_matrix(
+    recorder: FLMetricsRecorder,
+    results: List[Tuple[ClientProxy, Any]],
+    server_round: int,
+    prev_bta: float,
+    prev_bta_round: int,
+    metrics_aggregated: Optional[Dict[str, Scalar]],
+    strategy_tag: str = "FedBN",
+) -> Optional[Dict[str, Scalar]]:
+    """Accumulate client confusion matrices for macro P/R/F1 and BTA synchronization."""
+    if not results or not hasattr(recorder, "record_accumulated_confusion_matrix"):
+        return metrics_aggregated
+
+    cm_total: Optional[np.ndarray] = None
+    num_cm_clients = 0
+    for _, eval_res in results:
+        num_examples = int(getattr(eval_res, "num_examples", 0) or 0)
+        if num_examples <= 0:
+            continue
+        m = getattr(eval_res, "metrics", None) or {}
+        cm_raw = m.get("confusion_matrix_json")
+        if not cm_raw:
+            continue
+        try:
+            cm_client = np.asarray(
+                json.loads(cm_raw) if isinstance(cm_raw, str) else cm_raw,
+                dtype=np.int64,
+            )
+            if cm_client.ndim != 2 or cm_client.shape[0] != cm_client.shape[1]:
+                continue
+            if cm_total is None:
+                cm_total = cm_client.copy()
+            elif cm_client.shape == cm_total.shape:
+                cm_total += cm_client
+            else:
+                log(
+                    WARNING,
+                    "[%s] Skipping mismatched confusion matrix shape %s (expected %s) at round %d",
+                    strategy_tag,
+                    cm_client.shape,
+                    cm_total.shape,
+                    server_round,
+                )
+                continue
+            num_cm_clients += 1
+        except Exception as e:
+            log(WARNING, "[%s] Failed to parse client confusion_matrix_json: %s", strategy_tag, e)
+
+    if cm_total is not None and cm_total.sum() > 0:
+        is_new_bta = (
+            recorder.bta_round == server_round
+            and (prev_bta_round == 0 or recorder.bta > prev_bta + 1e-5)
+        )
+        report = recorder.record_accumulated_confusion_matrix(
+            server_round=server_round,
+            cm_total=cm_total,
+            is_new_bta=is_new_bta,
+        )
+        if metrics_aggregated is None:
+            metrics_aggregated = {}
+        metrics_aggregated["precision"] = float(report["precision"])
+        metrics_aggregated["recall"] = float(report["recall"])
+        metrics_aggregated["f1_score"] = float(report["f1_score"])
+        log(
+            INFO,
+            "[%s] Round %d Accumulated CM (%d clients, N=%d) | Acc: %.2f%% | Macro P: %.4f | R: %.4f | F1: %.4f%s",
+            strategy_tag,
+            server_round,
+            num_cm_clients,
+            int(report["total_samples"]),
+            float(report["accuracy"]) * 100.0,
+            float(report["precision"]),
+            float(report["recall"]),
+            float(report["f1_score"]),
+            " [NEW BTA]" if is_new_bta else "",
+        )
+
+    return metrics_aggregated
 
 
 def _fedbn_aggregate(
@@ -40,7 +177,20 @@ def _fedbn_aggregate(
     bn_mask: List[bool],
 ) -> List[np.ndarray]:
     """Aggregate model updates by averaging non-BN parameters and preserving server BN parameters."""
-    total_examples = sum(fit_res.num_examples for _, fit_res in results)
+    valid_results = []
+    for proxy, fit_res in results:
+        client_params = parameters_to_ndarrays(fit_res.parameters)
+        if any(np.isnan(a).any() or np.isinf(a).any() for a in client_params):
+            cid = _resolve_client_cid(proxy, fit_res)
+            log(WARNING, "[FedBN] Discarding update from Client %s due to NaN/Inf values!", cid)
+            continue
+        valid_results.append((proxy, fit_res, client_params))
+
+    if not valid_results:
+        log(WARNING, "[FedBN] All client updates were invalid (NaN/Inf). Retaining global parameters.")
+        return global_parameters
+
+    total_examples = sum(fit_res.num_examples for _, fit_res, _ in valid_results)
     if total_examples == 0:
         return global_parameters
 
@@ -49,8 +199,7 @@ def _fedbn_aggregate(
 
     client_params_list = []
     client_weights = []
-    for _, fit_res in results:
-        client_params = parameters_to_ndarrays(fit_res.parameters)
+    for _, fit_res, client_params in valid_results:
         client_params_list.append(client_params)
         client_weights.append(fit_res.num_examples / total_examples)
 
@@ -62,6 +211,8 @@ def _fedbn_aggregate(
             # Weighted average across clients for non-BN parameters
             for c_params, p_i in zip(client_params_list, client_weights):
                 aggregated_params[layer_idx] += p_i * np.asarray(c_params[layer_idx], dtype=np.float64)
+            if np.isnan(aggregated_params[layer_idx]).any() or np.isinf(aggregated_params[layer_idx]).any():
+                aggregated_params[layer_idx] = np.copy(global_parameters[layer_idx])
 
     return [
         arr.astype(g.dtype)
@@ -97,6 +248,9 @@ class FedBNStrategy(FedStrategyBase):
                 "so local BN statistics are not aggregated on the server. Please pass model=<model_instance>."
             )
 
+        if "evaluate_metrics_aggregation_fn" not in kwargs or kwargs["evaluate_metrics_aggregation_fn"] is None:
+            kwargs["evaluate_metrics_aggregation_fn"] = _default_fedbn_eval_metrics_aggregation
+
         super().__init__(
             early_stop_patience=early_stop_patience,
             early_stop_metric=early_stop_metric,
@@ -111,6 +265,13 @@ class FedBNStrategy(FedStrategyBase):
         self.num_bn_layers = sum(self.bn_mask)
         self.num_non_bn_layers = len(self.bn_mask) - self.num_bn_layers
         self._current_global_params: Optional[List[np.ndarray]] = None
+
+        self._sd_keys: List[str] = list(model.state_dict().keys())
+        self._bn_key_indices: List[Tuple[int, str]] = [
+            (idx, k) for idx, (k, is_bn) in enumerate(zip(self._sd_keys, self.bn_mask)) if is_bn
+        ]
+        self._latest_client_bn_states: Dict[str, Dict[str, torch.Tensor]] = {}
+        self._best_client_bn_states: Dict[str, Dict[str, torch.Tensor]] = {}
 
     def configure_fit(self, server_round: int, parameters: Parameters, client_manager):
         """Record round start time, cache global parameters as ndarrays, or halt if early stopped."""
@@ -130,6 +291,17 @@ class FedBNStrategy(FedStrategyBase):
             return None, {}
         if not self.accept_failures and failures:
             return None, {}
+
+        if self._current_global_params is None and self.model is not None:
+            self._current_global_params = get_parameters(self.model)
+
+        # Cache latest per-client local BN states on server for Multi-BN checkpointing
+        _cache_client_bn_states(
+            results=results,
+            bn_key_indices=self._bn_key_indices,
+            num_layers=len(self._sd_keys),
+            target_store=self._latest_client_bn_states,
+        )
 
         if self._current_global_params is not None:
             aggregated_ndarrays = _fedbn_aggregate(
@@ -165,6 +337,7 @@ class FedBNStrategy(FedStrategyBase):
             results=results,
             failures=failures,
         )
+        self._current_global_params = aggregated_ndarrays
 
         log(
             INFO,
@@ -177,6 +350,77 @@ class FedBNStrategy(FedStrategyBase):
         )
 
         return parameters_aggregated, metrics_aggregated
+
+    def check_early_stopping(
+        self,
+        server_round: int,
+        metrics: Dict[str, Any],
+        loss: Optional[float] = None,
+        parameters: Optional[Parameters] = None,
+    ) -> bool:
+        """Snapshot best client BN states whenever early stopping records a new best round."""
+        prev_best_round = self._best_round
+        stopped = super().check_early_stopping(
+            server_round=server_round,
+            metrics=metrics,
+            loss=loss,
+            parameters=parameters,
+        )
+        if (
+            self._best_round == server_round
+            and (server_round != prev_best_round or not self._best_client_bn_states)
+            and self._latest_client_bn_states
+        ):
+            self._best_client_bn_states = {
+                cid: {k: v.detach().cpu().clone() for k, v in bn_sd.items()}
+                for cid, bn_sd in self._latest_client_bn_states.items()
+            }
+        return stopped
+
+    def get_best_client_bn_states(self) -> Dict[str, Dict[str, torch.Tensor]]:
+        """Return deep-cloned client BN states from the best round (fallback to latest)."""
+        source = (
+            self._best_client_bn_states
+            if self._best_client_bn_states
+            else self._latest_client_bn_states
+        )
+        return {
+            cid: {k: v.detach().cpu().clone() for k, v in bn_sd.items()}
+            for cid, bn_sd in source.items()
+        }
+
+    def get_latest_client_bn_states(self) -> Dict[str, Dict[str, torch.Tensor]]:
+        """Return deep-cloned client BN states from the most recent fit round."""
+        return {
+            cid: {k: v.detach().cpu().clone() for k, v in bn_sd.items()}
+            for cid, bn_sd in self._latest_client_bn_states.items()
+        }
+
+    def aggregate_evaluate(
+        self,
+        server_round: int,
+        results: List[Tuple[ClientProxy, Any]],
+        failures: List[Union[Tuple[ClientProxy, Any], BaseException]],
+    ) -> Tuple[Optional[float], Dict[str, Scalar]]:
+        """Aggregate client evaluations and accumulate global confusion matrix for P/R/F1."""
+        prev_bta = self.recorder.bta
+        prev_bta_round = self.recorder.bta_round
+
+        loss_aggregated, metrics_aggregated = super().aggregate_evaluate(
+            server_round, results, failures
+        )
+
+        metrics_aggregated = _accumulate_eval_confusion_matrix(
+            recorder=self.recorder,
+            results=results,
+            server_round=server_round,
+            prev_bta=prev_bta,
+            prev_bta_round=prev_bta_round,
+            metrics_aggregated=metrics_aggregated,
+            strategy_tag="FedBN",
+        )
+
+        return loss_aggregated, metrics_aggregated
 
     def configure_evaluate(
         self, server_round: int, parameters: Parameters, client_manager

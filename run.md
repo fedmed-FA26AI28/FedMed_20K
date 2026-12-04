@@ -1,10 +1,11 @@
 # FedMedAI: Execution and Run Guide
 
-This document provides complete instructions for executing the **FedMedAI** system across three primary operational modes:
+This document provides complete instructions for executing the **FedMedAI** system across four primary operational modes:
 
 1. **Centralized Baseline Training on PC**: Train CNN models on the full dataset without federation to establish the empirical upper-bound benchmark.
 2. **Distributed FL on Multiple Physical Devices (PC & Jetson Cluster)**: Run Federated Learning across real machines connected over local network (LAN) using TCP/gRPC sockets.
 3. **Automated Multi-Strategy Simulation Benchmark**: Run automated multi-client FL simulations locally on a single machine across partition schemes and strategies.
+4. **Post-Training Inference & Multi-BN Wrapper Demo**: Load standard checkpoints, single-client checkpoints, or combined Multi-BN Wrapper checkpoints (`FedBN` / `FedBNS`) in the Desktop GUI or Python API.
 
 ---
 
@@ -15,7 +16,7 @@ Activate the project Python virtual environment:
 - **Windows PowerShell**:
 
   ```powershell
-  D:\FPT\KLTN\FED\.venv\Scripts\Activate.ps1
+  .venv\Scripts\Activate.ps1
   ```
 
 - **Linux (Ubuntu PC / Jetson)**:
@@ -38,6 +39,12 @@ Verify neural network architectures:
   python -m models.baseline_bn
   ```
 
+- **MobileNetV3-Small** (~1.52M parameters / ~5.94 MB checkpoint, 34 `BatchNorm2d` layers; `mobilenet_v3_small` trained from scratch):
+
+  ```bash
+  python -c "from models import get_model; m = get_model('mobilenet_v3_small', num_classes=8, input_size=(64, 64)); print(sum(p.numel() for p in m.parameters()))"
+  ```
+
 ---
 
 ## 1. Centralized Baseline Training on PC
@@ -56,6 +63,18 @@ Centralized training optimizes the model on the full training set without partit
   
   ```bash
   python -m experiments.train_centralized --dataset pathmnist --model baseline_bn --optimizer adamw --epochs 50 --batch_size 64 --lr 0.001
+  ```
+
+- **MobileNetV3-Small at Higher Resolution** (e.g. `224x224` PathMNIST with `mobilenet_v3_small`):
+
+  ```bash
+  python -m experiments.train_centralized --dataset pathmnist --img_size 224 --model mobilenet_v3_small --optimizer sgd --epochs 100 --batch_size 256 --lr 0.01
+  ```
+
+- **Sequential Centralized Benchmark Runner (`test_centralized.sh`)** (runs 5 seeds `42..46` sequentially on Linux/VM):
+
+  ```bash
+  ./test_centralized.sh -m mobilenet_v3_small -d pathmnist --img_size 224
   ```
 
 - **Linux Background Execution (`nohup`)**:
@@ -85,19 +104,19 @@ Artifacts are automatically saved to `results/centralized/<timestamp>/` (or `res
 | `--output_dir`, `--save_dir` | `str` | `None` | Custom output directory to store centralized training artifacts. |
 | `--dataset` | `str` | `pathmnist` | Dataset name: `bloodmnist`, `pathmnist`, `organamnist`. |
 | `--img_size` | `int` | `28` | MedMNIST image resolution: `28`, `64`, `128`, or `224`. |
-| `--model` | `str` | `baseline_bn` | Architecture: `baseline_bn` (Classic CNN with BatchNorm) or `baseline` (FedSLD classic CNN). |
-| `--optimizer` | `str` | `adam` | Optimizer type: `adam`, `sgd`, or `adamw`. |
-| `--momentum` | `float` | `0.0` | Momentum factor when using `--optimizer sgd`. |
+| `--model` | `str` | `baseline_bn` | Architecture: `baseline_bn`, `baseline`, or `mobilenet_v3_small`. |
+| `--optimizer` | `str` | `sgd` | Optimizer type: `adam`, `sgd`, or `adamw`. |
+| `--momentum` | `float` | `0.9` | Momentum factor when using `--optimizer sgd`. |
 | `--epochs` | `int` | `100` | Maximum training epochs (early stopping automatically halts when validation loss plateaus). |
 | `--batch_size` | `int` | `256` | DataLoader mini-batch size. |
 | `--lr`, `--learning_rate` | `float` | `0.01` | Initial learning rate. |
-| `--lr_patience` | `int` | `5` | Epochs without validation loss improvement before `ReduceLROnPlateau` decays LR. |
+| `--lr_patience` | `int` | `0` *(YAML; fallback `3`)* | Epochs without validation loss improvement before `ReduceLROnPlateau` decays LR (`0` = disabled). |
 | `--lr_factor` | `float` | `0.5` | Multiplicative factor of learning rate reduction (`new_lr = lr * factor`). |
 | `--min_lr` | `float` | `1e-6` | Lower bound for learning rate. |
-| `--early_stop_patience` | `int` | `15` | Epochs without validation loss improvement before stopping training early. |
-| `--augment` / `--no-augment` | `bool` | `True` | Toggle training data augmentation (Random Crop and Horizontal Flip). |
-| `--random_crop` / `--no-random_crop` | `bool` | `True` | Toggle RandomCrop (padding=2, reflection mode) on 28x28 images. |
-| `--random_flip` / `--no-random_flip` | `bool` | `True` | Toggle RandomHorizontalFlip on training images. |
+| `--early_stop_patience` | `int` | `0` *(YAML; fallback `8`)* | Epochs without validation loss improvement before stopping training early (`0` = disabled). |
+| `--augment` / `--no-augment` | `bool` | `False` *(YAML; fallback `True`)* | Toggle training data augmentation (Random Crop and Horizontal Flip). |
+| `--random_crop` / `--no-random_crop` | `bool` | `False` *(YAML; fallback `True`)* | Toggle RandomCrop (reflection mode) with dynamic `padding=max(2, img_size // 14)` scaling across image sizes. |
+| `--random_flip` / `--no-random_flip` | `bool` | `False` *(YAML; fallback `True`)* | Toggle RandomHorizontalFlip on training images. |
 | `--seed` | `int` | `42` | Global random seed for reproducible initialization and data shuffling. |
 
 ---
@@ -141,6 +160,14 @@ Generate non-IID partition splits with paired local test sets on the server (or 
   python -m experiments.run_partition --num_clients 12 --dataset organamnist --partition_mode pathological --seed 42 --local_test
   ```
 
+- **Higher-Resolution MedMNIST Partitioning** (`--img_size` / `--image_size`: `28`, `64`, `128`, `224`):
+
+  ```bash
+  python -m experiments.run_partition --num_clients 12 --dataset pathmnist --img_size 224 --partition_mode practical --seed 42 --local_test
+  ```
+
+> **Note:** In MedMNIST, sample counts and label ordering are identical across `28`, `64`, `128`, and `224` — only pixel resolution differs. Partition filenames remain resolution-agnostic (`partition_<dataset>_<mode>_...json`) so existing partitions work for any `--img_size`, while `--img_size` downloads/loads the chosen resolution `.npz` and records `"img_size"` in the JSON metadata.
+
 Partition artifacts are saved to `data/partitions/`:
 
 - `partition_<dataset>_<mode>_localtest_seed<seed>_clients<num>.json`: Contains `client_indices` for training and `test_indices` for local client evaluation.
@@ -160,8 +187,11 @@ Partition artifacts are saved to `data/partitions/`:
    Or override parameters directly via CLI:
   
    ```bash
-   # Launch Proposed Strategy (FedBN + SCAFFOLD) for 12 clients over 40 rounds:
-   python -m server.server --strategy proposed --model baseline_bn --rounds 40 --min_clients 12 --local_test --host 0.0.0.0 --port 8080
+   # Launch Proposed Strategy (FedBNS = FedBN + SCAFFOLD) for 12 clients over 40 rounds:
+   python -m server.server --strategy fedbns --model baseline_bn --rounds 40 --min_clients 12 --local_test --host 0.0.0.0 --port 8080
+
+   # Launch FedBNS with MobileNetV3-Small at 64x64 resolution:
+   python -m server.server --strategy fedbns --model mobilenet_v3_small --dataset pathmnist --img_size 64 --rounds 40 --min_clients 12 --local_test --host 0.0.0.0 --port 8080
 
    # Launch FedSOL Server (Self-Centered Optimization, rho=0.05, loss_type=kl):
    python -m server.server --strategy fedsol --model baseline_bn --fedsol_rho 0.05 --fedsol_loss_type kl --fedsol_temperature 3.0 --rounds 40 --min_clients 12 --local_test
@@ -202,7 +232,7 @@ Run client instances on each physical machine pointing to the server address (Re
 | `--strategy` | `str` | `fedbns` | Aggregation strategy: `fedavg`, `fedprox`, `fedbn`, `scaffold`, `fedbns`, `proposed`, `fedsld`, `fedsol`, `fedswitch`. |
 | `--dataset` | `str` | `pathmnist` | Dataset name: `bloodmnist`, `pathmnist`, `organamnist`. |
 | `--img_size` | `int` | `28` | MedMNIST image resolution: `28`, `64`, `128`, or `224`. |
-| `--model` | `str` | `baseline_bn` | Model architecture: `baseline_bn` (with BN) or `baseline` (without BN). |
+| `--model` | `str` | `baseline_bn` | Model architecture: `baseline_bn`, `baseline`, or `mobilenet_v3_small`. |
 | `--partition_mode` | `str` | `practical` | Partition mode (`practical`, `pathological`, `dirichlet_0.3`, etc.). |
 | `--partition_path` | `str` | `None` | Path to training partition JSON. If omitted, auto-resolved from dataset and partition mode. |
 | `--rounds` | `int` | `40` | Total communication rounds. |
@@ -211,11 +241,11 @@ Run client instances on each physical machine pointing to the server address (Re
 | `--lr_mode` | `str` | `fixed` | Learning rate mode: `fixed`, `client_loss`, or `server_decay`. |
 | `--learning_rate` | `float` | `0.01` | Initial base learning rate. |
 | `--local_test` | `bool` | `True` | Track BMCTA and BTA on client-specific local test sets (required for FedBN and FedBNS). |
-| `--server_eval` | `bool` | `True` | Evaluate aggregated model on server global test set each round. |
+| `--server_eval` | `bool` | `False` | Evaluate aggregated model on server global test set each round. |
 | `--proximal_mu` | `float` | `0.01` | FedProx proximal penalty coefficient. |
 | `--fedsld_epsilon` | `float` | `1e-6` | FedSLD smoothing epsilon for batch loss reweighting. |
 | `--fedsld_reduction` | `str` | `mean` | FedSLD batch loss reduction mode (`mean` or `sum`). |
-| `--fedsol_rho` | `float` | `0.05` | FedSOL SAM perturbation radius $\rho$. |
+| `--fedsol_rho` | `float` | `2.0` | FedSOL SAM perturbation radius $\rho$. |
 | `--fedsol_loss_type` | `str` | `kl` | FedSOL proximal discrepancy loss metric (`kl` or `l2`). |
 | `--fedsol_temperature` | `float` | `3.0` | FedSOL softmax temperature $T$ for KL divergence. |
 | `--fedsol_adaptive` / `--no-fedsol_adaptive` | `bool` | `False` | FedSOL adaptive perturbation radius. |
@@ -236,13 +266,13 @@ Run client instances on each physical machine pointing to the server address (Re
 | `--config` | `str` | `configs/experiment.yaml` | Path to YAML experiment configuration file. |
 | `--dataset` | `str` | `pathmnist` | Dataset name: `bloodmnist`, `pathmnist`, `organamnist`. |
 | `--img_size` | `int` | `28` | MedMNIST image resolution: `28`, `64`, `128`, or `224`. |
-| `--model` | `str` | `baseline_bn` | Model architecture: `baseline_bn` or `baseline`. |
+| `--model` | `str` | `baseline_bn` | Model architecture: `baseline_bn`, `baseline`, or `mobilenet_v3_small`. |
 | `--partition_mode` | `str` | `practical` | Partition mode (`practical`, `pathological`, `dirichlet_0.3`, etc.). |
 | `--partition_path` | `str` | `None` | Path to partition JSON. If omitted, auto-detected from `data/partitions/`. |
 | `--num_clients` | `int` | `12` | Total number of clients in partition split. |
 | `--strategy` | `str` | `fedbns` | Client FL strategy (`fedavg`, `fedprox`, `fedbn`, `scaffold`, `fedbns`, `fedsld`, `fedsol`, `fedswitch`). |
 | `--optimizer` | `str` | `sgd` | Client local optimizer: `adam`, `sgd`, or `adamw`. |
-| `--fedsol_rho` | `float` | `0.05` | FedSOL SAM perturbation radius $\rho$. |
+| `--fedsol_rho` | `float` | `2.0` | FedSOL SAM perturbation radius $\rho$. |
 | `--fedsol_loss_type` | `str` | `kl` | FedSOL proximal discrepancy loss metric (`kl` or `l2`). |
 | `--fedsol_temperature` | `float` | `3.0` | FedSOL softmax temperature $T$ for KL divergence. |
 | `--fedsol_adaptive` / `--no-fedsol_adaptive` | `bool` | `False` | FedSOL adaptive perturbation radius. |
@@ -251,13 +281,13 @@ Run client instances on each physical machine pointing to the server address (Re
 | `--local_test` | `bool` | `True` | Load paired local test split for client evaluation. |
 | `--batch_size` | `int` | `256` | DataLoader mini-batch size (set integer or null to inherit per-device profile). |
 | `--num_workers` | `int` | `0` | DataLoader worker threads (0 is recommended for network clients). |
-| `--save_metrics` | `bool` | `True` | Save local CSV metrics and latency logs. |
+| `--no_save_metrics` | `flag` | `False` | Disable saving local CSV metrics and latency logs (saving is enabled by default). |
 
 ---
 
 ## 3. Automated Multi-Strategy Simulation Benchmark
 
-The simulation harness ([`experiments/run_simulation.py`](file:///D:/FPT/KLTN/FED/FedMedAI_Study/experiments/run_simulation.py)) enables automated, multi-run benchmarking locally on a single machine across multiple datasets, non-IID partitions, and FL strategies using [`configs/simulation.yaml`](file:///D:/FPT/KLTN/FED/FedMedAI_Study/configs/simulation.yaml).
+The simulation harness ([`experiments/run_simulation.py`](experiments/run_simulation.py)) enables automated, multi-run benchmarking locally on a single machine across multiple datasets, non-IID partitions, and FL strategies using [`configs/simulation.yaml`](configs/simulation.yaml).
 
 ### 3.1. Supported Benchmark Strategies
 
@@ -304,6 +334,18 @@ The simulation harness ([`experiments/run_simulation.py`](file:///D:/FPT/KLTN/FE
   python -m experiments.run_simulation --datasets pathmnist --partitions practical --strategies fedswitch --model baseline_bn --optimizer sgd --learning_rate 0.01 --fedswitch_coverage 0.9 --fedswitch_epsilon 1.0 --fedswitch_c_bound 50 --rounds 40 --num_clients 12 --local_test
   ```
 
+- **FedBNS + MobileNetV3-Small at 64x64** (accumulated CM server eval + Multi-BN Wrapper checkpoint output):
+
+  ```bash
+  python -m experiments.run_simulation --datasets pathmnist --img_size 64 --partitions practical --strategies fedbns --model mobilenet_v3_small --optimizer sgd --learning_rate 0.01 --lr_mode fixed --batch_size 256 --rounds 40 --num_clients 12 --local_test
+  ```
+
+- **Sequential Benchmark Script (`test.sh`)** (runs 3 seeds `42..44` sequentially on Linux/VM):
+
+  ```bash
+  ./test.sh fedbns mobilenet_v3_small pathmnist practical --img_size 64
+  ```
+
 - **Benchmark Run with Optional Gradient Clipping** (e.g. clipping L2 norm to 1.0):
 
   ```bash
@@ -321,7 +363,7 @@ Simulation outputs are compiled in `results/simulation/<name_or_timestamp>/`:
 - `<dataset>_compare_loss_curves.png`: Cross-strategy loss convergence curves.
 - `<dataset>_compare_accuracy_barchart.png`: Comparison bar chart of final and peak test accuracy.
 - `<dataset>_compare_runtime_barchart.png`: Runtime comparison bar chart.
-- `<dataset>/<partition>/<strategy>/`: Individual run artifacts (models, CSVs, parameter dynamics).
+- `<dataset>/<partition>/<strategy>/`: Individual run artifacts (models, CSVs, parameter dynamics; for `fedbn`/`fedbns`, also includes `confusion_matrix.png`, `per_class_metrics.png`, `classification_evaluation` in `fl_results.json`, and single-file Multi-BN `best_model.pth`/`final_model.pth`).
 
 ### 3.4. CLI Options Reference for Simulation (`experiments/run_simulation.py`)
 
@@ -332,19 +374,19 @@ Simulation outputs are compiled in `results/simulation/<name_or_timestamp>/`:
 | `--datasets` | `datasets` | `[pathmnist]` | List of datasets: `bloodmnist`, `pathmnist`, `organamnist`. |
 | `--img_size` | `img_size` | `28` | MedMNIST image resolution: `28`, `64`, `128`, or `224`. |
 | `--partitions` | `partitions` | `[practical]` | List of partitions: `practical`, `pathological`, `dirichlet_0.3`, `dirichlet_0.1`, `dirichlet_1.0`. |
-| `--strategies` | `strategies` | `[proposed]` | List of strategies: `fedavg`, `fedprox`, `fedbn`, `scaffold`, `proposed`, `fedsld`, `fedsol`, `fedswitch`. |
+| `--strategies` | `strategies` | `[fedbns]` | List of strategies: `fedavg`, `fedprox`, `fedbn`, `scaffold`, `fedbns` (`proposed`), `fedsld`, `fedsol`, `fedswitch`. |
 | `--num_clients` | `num_clients` | `12` | Number of simulated clients participating in the federation. |
-| `--rounds` | `rounds` | `40` | Total communication rounds per run. |
+| `--rounds` | `rounds` | `80` | Total communication rounds per run. |
 | `--local_epochs` | `local_epochs` | `5` | Local epochs per client per round. |
 | `--batch_size` | `batch_size` | `256` | DataLoader mini-batch size. |
-| `--model` | `model` | `baseline_bn` | Architecture: `baseline_bn` or `baseline`. |
-| `--optimizer` | `optimizer` | `adam` | Optimizer type: `adam` or `sgd`. |
+| `--model` | `model` | `baseline_bn` | Architecture: `baseline_bn`, `baseline`, or `mobilenet_v3_small`. |
+| `--optimizer` | `optimizer` | `sgd` | Optimizer type: `adam`, `sgd`, or `adamw`. |
 | `--learning_rate`, `--lr` | `learning_rate` | `0.01` | Base initial learning rate. |
 | `--lr_mode` | `lr_mode` | `fixed` | LR scheduling mode: `fixed`, `client_loss`, `server_decay`. |
 | `--local_test` | `local_test` | `True` | Partition test set across clients and record BMCTA / BTA. |
-| `--server_eval` | `server_eval` | `True` | Evaluate global test set at server. |
+| `--server_eval` | `server_eval` | `False` | Evaluate global test set at server. |
 | `--proximal_mu` | `proximal_mu` | `0.01` | Proximal penalty $\mu$ for FedProx. |
-| `--fedsol_rho` | `fedsol_rho` | `0.05` | FedSOL SAM perturbation radius $\rho$. |
+| `--fedsol_rho` | `fedsol_rho` | `2.0` | FedSOL SAM perturbation radius $\rho$. |
 | `--fedsol_loss_type` | `fedsol_loss_type` | `kl` | FedSOL proximal discrepancy loss metric (`kl` or `l2`). |
 | `--fedsol_temperature` | `fedsol_temperature` | `3.0` | FedSOL softmax temperature $T$. |
 | `--fedsol_adaptive` / `--no-fedsol_adaptive` | `fedsol_adaptive` | `False` | FedSOL adaptive perturbation radius. |
@@ -356,3 +398,31 @@ Simulation outputs are compiled in `results/simulation/<name_or_timestamp>/`:
 | `--client_module` | `client_module` | `client.client` | Subprocess client engine (`client.client` for parallel; `experiments.simulation_client` for GPU lock). |
 | `--client_cpu_threads` | `client_cpu_threads` | `1` | PyTorch CPU threads per subprocess (prevents CPU thread thrashing). |
 | `--timeout_per_run` | `timeout_per_run` | `0` | Maximum timeout seconds per run (<=0 disables timeout). |
+
+---
+
+## 4. FedBN / FedBNS Evaluation & Multi-BN Wrapper Inference
+
+Because `fedbn` and `fedbns` (`proposed`) do not aggregate Batch Normalization (BN) layers on the server, FedMedAI handles evaluation and post-training inference specially:
+
+### 4.1. Server Evaluation via Accumulated Client Confusion Matrices
+- During federated evaluation, each `fedbn`/`fedbns` client evaluates on its local test partition (keeping its local BN statistics) and sends a `(C, C)` local confusion matrix (`confusion_matrix_json`) back to the server.
+- The server sums all client confusion matrices element-by-element to reconstruct the full-test confusion matrix and computes **Accuracy**, macro-averaged **Precision**, **Recall**, **F1**, **Balanced Accuracy**, and per-class metrics.
+- Per-round `eval_precision`, `eval_recall`, and `eval_f1_score` are written to `round_metrics.csv`, BTA and final reports are saved in `fl_results.json` (`classification_evaluation`), and BTA-round `confusion_matrix.png` + `per_class_metrics.png` are generated automatically.
+
+### 4.2. Single-File Multi-BN Wrapper Packaging & Inference
+- During `fedbn` / `fedbns` training, the server caches each client's local BN parameters (`weight`, `bias`, `running_mean`, `running_var`, `num_batches_tracked`) from `fit()` updates, snapshots them at the BTA (best) round, and saves `best_model.pth` and `final_model.pth` directly as a **single combined Multi-BN Wrapper checkpoint** (`wrapper_type="multi_bn"`: 1 shared backbone + classifier + $K$ lightweight BN state dicts).
+- Individual client checkpoints (`clients/client_*/best_model.pth`) remain standard single-client models and can still be loaded independently for single-client inference.
+- In the **Desktop Dashboard** (`python run_dashboard.py` -> **Inference** tab) or `inference.engine.ModelInferenceEngine`, loading a Multi-BN checkpoint automatically enables **Multi-BN Min Entropy Routing** for both **Single Image Prediction** and **Validation/Test Set Evaluation**:
+  - **Min Entropy (`min_entropy`, default)**: Minimum Entropy / Confidence Routing — selects the client BN branch with the lowest Shannon entropy $H(p_k)$ (best suited for rare disease classes under Non-IID splits).
+
+### 4.3. Packing Legacy FedBN / FedBNS Runs (`scripts/pack_multi_bn.py`)
+For older `fedbn`/`fedbns` runs saved before Multi-BN server packaging was enabled, pack the shared server weights and per-client BN layers into one deployable `.pth` file:
+
+```bash
+# Auto-discover best_model.pth + clients/client_*/best_model.pth inside a run directory:
+python -m scripts.pack_multi_bn --run_dir results/federated/fedbns/<run_name>
+
+# Or specify explicit paths:
+python -m scripts.pack_multi_bn --shared_ckpt path/to/best_model.pth --client_ckpts path/to/clients --output path/to/multi_bn_best.pth
+```

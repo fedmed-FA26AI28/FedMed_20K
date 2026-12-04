@@ -37,8 +37,8 @@ partitions:
 #   - 'scaffold' : Control variates for client drift (Karimireddy et al., 2020)
 #   - 'fedbns'   : FedBN + SCAFFOLD (Dual-Heterogeneity, alias: 'proposed')
 #   - 'fedsld'   : Shared Label Distribution with dynamic batch reweighting (Luo & Wu, IEEE ISBI 2022)
-#   - 'fedsol'   : Self-Centered Optimization with ExpSAM & reference model (Lee et al., NeurIPS 2024)
-#   - 'fedswitch': Stage-Switching Federated Learning with DP Histogram Estimation (MICCAI 2024)
+#   - 'fedsol'   : Self-Centered Optimization with ExpSAM & reference model (Lee et al., CVPR 2024)
+#   - 'fedswitch': Stage-Switching Federated Learning with DP Histogram Estimation (Cacace et al., MICCAI 2026)
 strategies:
   - fedbns
 
@@ -47,7 +47,7 @@ rounds: 80                        # Total federated communication rounds
 local_epochs: 5                   # Local training epochs on each client per round
 batch_size: 256                   # Client training mini-batch size
 learning_rate: 0.01               # Base initial learning rate
-model: baseline                        # Architecture: 'baseline' (~570K params without BN) or 'baseline_bn' (~570K params with BN)
+model: baseline_bn                # Architecture: 'baseline_bn', 'baseline', or 'mobilenet_v3_small'
 optimizer: sgd                   # Optimizer: 'adam', 'sgd', or 'adamw'
 momentum: 0.9                     # SGD momentum (0.0 for pure SGD)
 weight_decay: 0.0001              
@@ -68,7 +68,7 @@ lr_mode: fixed
 # Settings for 'client_loss' mode:
 client_lr_patience: 2             # Local epochs without improvement before reducing LR
 client_lr_factor: 0.5             # Multiplicative factor of LR reduction
-client_lr_min: 0.00001           # Minimum learning rate lower bound
+client_lr_min: 0.000001           # Minimum learning rate lower bound
 
 # Settings for 'server_decay' mode:
 lr_decay_steps: 15                 # Decay learning rate every N rounds
@@ -77,6 +77,8 @@ server_lr_min: 0.00001            # Minimum learning rate lower bound for server
 
 # --- Algorithm-Specific Hyperparameters ---
 proximal_mu: 0.01                 # FedProx proximal coefficient (0.0 = FedAvg)
+fedsld_epsilon: 1.0e-6            # FedSLD label skew smoothing epsilon
+fedsld_reduction: mean            # FedSLD loss reduction mode ('mean' or 'sum')
 
 # FedSOL
 fedsol_rho: 2.0                   # SAM perturbation radius rho (paper Table 4/5 default = 2.0)
@@ -96,7 +98,7 @@ fedswitch_c_bound: 50             # Sensitivity clipping bound C for DP Laplace 
 clip_grad_norm: null              # Maximum L2 norm for gradient clipping (null = disabled)
 
 # --- Server Evaluation & Metrics Tracking ---
-server_eval: false                 # Centralized evaluation on global test set
+server_eval: true                 # Centralized evaluation on global test set
 local_test: true                  # Partition test set across clients and track BMCTA/BTA (FedSLD metric)
 early_stop_patience: 0            # Rounds without improvement before stopping (0 = disabled)
 early_stop_metric: accuracy       # Target metric to monitor: 'accuracy' or 'loss'

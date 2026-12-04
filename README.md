@@ -31,6 +31,7 @@ MedMNIST datasets are downloaded automatically on first run via `medmnist>=3.0.0
 
 - **`baseline_bn`** *(default)*: Classic 4-layer CNN with Batch Normalization (~570K parameters; required for `fedbn` / `fedbns` local BN experiments).
 - **`baseline`** *(aliases: `paper`, `classic_cnn`, `baseline_cnn`)*: Classic 4-layer CNN without Batch Normalization (~570K parameters, matching FedSLD ISBI 2022).
+- **`mobilenet_v3_small`**: MobileNetV3-Small trained from scratch (~1.52M parameters, 34 `BatchNorm2d` layers for FedBN / FedBNS / Multi-BN inference).
 
 ### Non-IID Data Partitioning (`datasets/partition.py`)
 
@@ -40,7 +41,7 @@ MedMNIST datasets are downloaded automatically on first run via `medmnist>=3.0.0
 
 ### Unified Desktop Dashboard
 
-- **4 Workspaces**: `FL Server Control`, `FL Client Node`, `Visualization`, and `Settings & Hyperparams`.
+- **5 Workspaces**: `FL Server Control`, `FL Client Node`, `Visualization`, `Model Inference` (single-image prediction, full validation/test evaluation, and Multi-BN Min Entropy routing for FedBN/FedBNS), and `Settings & Hyperparams`.
 - **Live Operations & Telemetry**: Auto-detected LAN/VPN IP with one-click copy, port conflict cleaner, pre-flight server ping tester, local partition/class inspector, hardware profile overrides (`pc`, `jetson_orin`, `jetson_nano`), and live CPU/RAM/GPU/VRAM telemetry.
 - **UI & Plot Continuity**: High-DPI aware scaling, Light/Dark theme toggle, collapsible sidebar, pop-out `Live Console` with font scaling and server/client switcher, and seamless client plot history merging on mid-run reconnects.
 
@@ -105,7 +106,7 @@ If you prefer setting up the virtual environment manually without `uv`:
    pip install -r requirements.txt
    ```
 
-### 3.5. Verify Installation
+### 3.4. Verify Installation
 
 Activate `.venv` and run the verification checks:
 
@@ -156,9 +157,13 @@ FedMedAI_Study/
 │   ├── theme.py                # Light/Dark palettes & High-DPI scaling helpers
 │   ├── components/             # Tabs, plot canvas, telemetry tables, log console
 │   └── runners/                # Subprocess runner & live MetricStreamParser
+├── inference/                  # Post-training model inference & evaluation engine
+│   └── engine.py               # Checkpoint loading, single-image/dataset eval, Multi-BN routing
 ├── models/                     # Deep learning architectures
 │   ├── baseline.py             # Classic 4-layer CNN (~570K params, no BN)
 │   ├── baseline_bn.py          # Classic 4-layer CNN (~570K params, with BN)
+│   ├── mobilenet_v3.py         # MobileNetV3-Small (from scratch)
+│   ├── multi_bn.py             # Multi-BN Wrapper & Min Entropy routing for FedBN/FedBNS
 │   ├── factory.py              # Model factory (get_model) & seed utilities
 │   └── utils.py                # Parameter & BatchNorm mask utilities
 ├── monitoring/                 # Metrics recording & telemetry utilities
@@ -167,8 +172,9 @@ FedMedAI_Study/
 │   ├── network.py              # LAN IPv4 detection & ping utilities
 │   ├── power.py                # Edge power monitoring helpers
 │   └── resource.py             # CPU/RAM/GPU usage sampling
-├── scripts/                    # Cluster & figure helper scripts
+├── scripts/                    # Cluster, inference, & figure helper scripts
 │   ├── distribute_data.py      # SCP data partition distribution to Jetson nodes
+│   ├── pack_multi_bn.py        # Pack legacy FedBN/FedBNS runs into Multi-BN .pth
 │   ├── ping_clients.py         # Multi-client LAN latency sweep logger
 │   └── generate_partition_figures.py # Publication-ready partition distribution plots
 ├── server/                     # FL Server execution
@@ -224,7 +230,7 @@ Launch the unified CustomTkinter orchestrator:
   python run_dashboard.py
   ```
 
-From the dashboard you can configure and launch the **FL Server Control** or **FL Client Node**, monitor real-time BTA/BMCTA/TA/MCTA and loss curves in **Visualization**, inspect deep hyperparameters in **Settings & Hyperparams**, open the pop-out **Live Console**, toggle Light/Dark mode, and run **Test** on your `.venv` dependencies.
+From the dashboard you can configure and launch the **FL Server Control** or **FL Client Node**, monitor real-time BTA/BMCTA/TA/MCTA and loss curves in **Visualization**, run single-image prediction and validation/test evaluation (including Multi-BN Min Entropy routing) in **Model Inference**, inspect deep hyperparameters in **Settings & Hyperparams**, open the pop-out **Live Console**, toggle Light/Dark mode, and run **Test** on your `.venv` dependencies.
 
 ### 6.2. Data Partitioning
 
@@ -284,7 +290,7 @@ python -m experiments.run_simulation --config configs/simulation.yaml
 | Mode | Output Directory | Key Files Generated |
 | :--- | :--- | :--- |
 | **Centralized** | `results/centralized/<run>/` | `best_model.pth`, `training_curves.png`, `confusion_matrix.png`, `per_class_metrics.png`, `centralized_results.json`, `summary_card.png` |
-| **Federated (Server)** | `results/federated/<strategy>/<run>/` | `best_model.pth`, `final_model.pth`, `fl_results.json`, round CSV metrics, comparison plots |
+| **Federated (Server)** | `results/federated/<strategy>/<run>/` | `best_model.pth`, `final_model.pth` (single-file Multi-BN checkpoints for FedBN/FedBNS), `fl_results.json`, round CSV metrics, comparison plots, and FedBN/FedBNS `confusion_matrix.png` & `per_class_metrics.png` |
 | **Federated (Client)** | `results/clients/client_<id>/` | `latest_state.pt`, `latest_model.pth`, `best_model.pth`, local epoch/round & ping CSVs |
 | **Simulation** | `results/simulation/<run>/` | Per-run logs, aggregated summary CSVs, cross-strategy comparison curves & heatmaps |
 | **Partitions** | `data/partitions/` | `partition_*.json` splits and `plots/dist_*.png` distribution figures |

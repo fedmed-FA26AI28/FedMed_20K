@@ -20,8 +20,7 @@ import os
 import json
 import time
 import datetime
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any, Union
+from typing import Dict, List, Optional, Tuple, Any
 
 import numpy as np
 
@@ -91,6 +90,119 @@ def parse_json_or_list(val: Any) -> List[float]:
     return []
 
 
+def _resolve_medmnist_class_names(
+    dataset_name: Optional[str], num_classes: int
+) -> List[str]:
+    """Resolve human-readable class names from MedMNIST INFO or fallback to Class 0..C-1."""
+    if dataset_name:
+        try:
+            from medmnist import INFO
+            ds_key = str(dataset_name).lower().strip()
+            if ds_key in INFO and isinstance(INFO[ds_key].get("label"), dict):
+                label_map = INFO[ds_key]["label"]
+                if len(label_map) == num_classes:
+                    return [str(label_map.get(str(i), f"Class {i}")) for i in range(num_classes)]
+        except Exception:
+            pass
+    return [f"Class {i}" for i in range(num_classes)]
+
+
+def compute_metrics_from_confusion_matrix(
+    cm: np.ndarray,
+    class_names: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Compute exact classification metrics from an integer (C, C) confusion matrix.
+
+    Macro-averaged precision, recall, and F1 match
+    `sklearn.metrics.precision_recall_fscore_support(..., labels=range(C), average='macro', zero_division=0)`.
+    """
+    cm_arr = np.asarray(cm, dtype=np.int64)
+    if cm_arr.ndim != 2 or cm_arr.shape[0] != cm_arr.shape[1]:
+        raise ValueError(f"Confusion matrix must be a 2D square array, got shape {cm_arr.shape}.")
+
+    num_classes = int(cm_arr.shape[0])
+    if class_names is not None and len(class_names) == num_classes:
+        resolved_names = [str(c) for c in class_names]
+    else:
+        resolved_names = [f"Class {i}" for i in range(num_classes)]
+
+    total_samples = int(cm_arr.sum())
+    tp = np.diag(cm_arr).astype(np.float64)
+    correct_samples = int(tp.sum())
+    accuracy = float(correct_samples / total_samples) if total_samples > 0 else 0.0
+
+    support = cm_arr.sum(axis=1).astype(np.float64)
+    pred_sum = cm_arr.sum(axis=0).astype(np.float64)
+
+    precision_class = np.divide(
+        tp, pred_sum, out=np.zeros(num_classes, dtype=np.float64), where=pred_sum > 0
+    )
+    recall_class = np.divide(
+        tp, support, out=np.zeros(num_classes, dtype=np.float64), where=support > 0
+    )
+    denom_f1 = precision_class + recall_class
+    f1_class = np.divide(
+        2.0 * precision_class * recall_class,
+        denom_f1,
+        out=np.zeros(num_classes, dtype=np.float64),
+        where=denom_f1 > 0,
+    )
+
+    if num_classes > 0:
+        macro_precision = float(np.mean(precision_class))
+        macro_recall = float(np.mean(recall_class))
+        macro_f1 = float(np.mean(f1_class))
+    else:
+        macro_precision = 0.0
+        macro_recall = 0.0
+        macro_f1 = 0.0
+
+    present_mask = support > 0
+    balanced_accuracy = float(np.mean(recall_class[present_mask])) if np.any(present_mask) else 0.0
+
+    if total_samples > 0:
+        weights = support / float(total_samples)
+        weighted_precision = float(np.sum(precision_class * weights))
+        weighted_recall = float(np.sum(recall_class * weights))
+        weighted_f1 = float(np.sum(f1_class * weights))
+    else:
+        weighted_precision = 0.0
+        weighted_recall = 0.0
+        weighted_f1 = 0.0
+
+    per_class = [
+        {
+            "class_id": int(i),
+            "class_name": resolved_names[i],
+            "precision": float(precision_class[i]),
+            "recall": float(recall_class[i]),
+            "f1_score": float(f1_class[i]),
+            "support": int(support[i]),
+        }
+        for i in range(num_classes)
+    ]
+
+    return {
+        "accuracy": float(accuracy),
+        "precision": float(macro_precision),
+        "recall": float(macro_recall),
+        "f1_score": float(macro_f1),
+        "balanced_accuracy": float(balanced_accuracy),
+        "weighted_precision": float(weighted_precision),
+        "weighted_recall": float(weighted_recall),
+        "weighted_f1": float(weighted_f1),
+        "precision_class": [float(x) for x in precision_class],
+        "recall_class": [float(x) for x in recall_class],
+        "f1_score_class": [float(x) for x in f1_class],
+        "support_class": [int(x) for x in support],
+        "class_names": resolved_names,
+        "per_class": per_class,
+        "confusion_matrix": cm_arr.tolist(),
+        "total_samples": total_samples,
+        "correct_samples": correct_samples,
+    }
+
+
 class FLMetricsRecorder:
     """Central metrics collector and report generator for FedMedAI FL runs."""
 
@@ -104,10 +216,14 @@ class FLMetricsRecorder:
         trainable_parameters: Optional[int] = None,
         model_weight_size_kb: Optional[float] = None,
         model_file_size_kb: Optional[float] = None,
+        dataset_name: Optional[str] = None,
     ):
         self.strategy_name = strategy_name
         self.proximal_mu = proximal_mu
         self.fl_start_time = time.time()
+        self.dataset_name: Optional[str] = (
+            str(dataset_name).lower().strip() if dataset_name else None
+        )
 
         # Model architecture & weight size metadata
         self.model_name: Optional[str] = model_name
@@ -152,6 +268,13 @@ class FLMetricsRecorder:
         self.parameter_client_records: List[Dict[str, Any]] = []
         self.parameter_layer_records: List[Dict[str, Any]] = []
 
+        # Accumulated Confusion Matrix & Classification Evaluation (FedBN / FedBNS)
+        self.eval_classification_history: Dict[int, Dict[str, Any]] = {}
+        self.bta_confusion_matrix: Optional[np.ndarray] = None
+        self.bta_classification_report: Optional[Dict[str, Any]] = None
+        self.final_confusion_matrix: Optional[np.ndarray] = None
+        self.final_classification_report: Optional[Dict[str, Any]] = None
+
     def set_model_info(
         self,
         model_name: Optional[str] = None,
@@ -183,7 +306,10 @@ class FLMetricsRecorder:
         elif self.model_name is not None and self.total_parameters is None:
             try:
                 from models.factory import get_model
-                temp_m = get_model(self.model_name)
+                lookup_name = str(self.model_name).lower().strip().replace("-", "_")
+                if lookup_name.startswith("mobilenet"):
+                    lookup_name = "mobilenet_v3_small"
+                temp_m = get_model(lookup_name)
                 self.total_parameters = sum(p.numel() for p in temp_m.parameters())
                 self.trainable_parameters = sum(
                     p.numel() for p in temp_m.parameters() if p.requires_grad
@@ -428,7 +554,7 @@ class FLMetricsRecorder:
                 self.best_eval_round = server_round
                 if loss_val is not None:
                     self.best_eval_loss = loss_val
-            if acc_val > self.bta:
+            if self.bta_round == 0 or acc_val > self.bta + 1e-5:
                 self.bta = acc_val
                 self.bta_round = server_round
 
@@ -492,7 +618,7 @@ class FLMetricsRecorder:
             self.bmcta_round = server_round
             self.bmcta_loss = mctl
 
-        if self.bta == 0.0 or wcta > self.bta:
+        if self.bta_round == 0 or wcta > self.bta + 1e-5:
             self.bta = wcta
             self.bta_round = server_round
 
@@ -505,6 +631,54 @@ class FLMetricsRecorder:
                 r["wcta"] = round(wcta, 6)
                 r["bta"] = round(self.bta, 6)
                 break
+
+    def record_accumulated_confusion_matrix(
+        self,
+        server_round: int,
+        cm_total: np.ndarray,
+        is_new_bta: bool = False,
+        class_names: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Record server-accumulated confusion matrix and macro/per-class metrics for a round."""
+        cm_arr = np.asarray(cm_total, dtype=np.int64).copy()
+        num_classes = int(cm_arr.shape[0])
+        resolved_names = (
+            list(class_names)
+            if class_names is not None and len(class_names) == num_classes
+            else _resolve_medmnist_class_names(self.dataset_name, num_classes)
+        )
+        report = compute_metrics_from_confusion_matrix(cm_arr, class_names=resolved_names)
+        report["round"] = int(server_round)
+
+        self.eval_classification_history[int(server_round)] = {
+            "round": int(server_round),
+            "accuracy": float(report["accuracy"]),
+            "precision": float(report["precision"]),
+            "recall": float(report["recall"]),
+            "f1_score": float(report["f1_score"]),
+            "balanced_accuracy": float(report["balanced_accuracy"]),
+            "weighted_precision": float(report["weighted_precision"]),
+            "weighted_recall": float(report["weighted_recall"]),
+            "weighted_f1": float(report["weighted_f1"]),
+            "total_samples": int(report["total_samples"]),
+            "correct_samples": int(report["correct_samples"]),
+        }
+
+        for r in self.round_records:
+            if r["round"] == server_round:
+                r["eval_precision"] = round(float(report["precision"]), 6)
+                r["eval_recall"] = round(float(report["recall"]), 6)
+                r["eval_f1_score"] = round(float(report["f1_score"]), 6)
+                break
+
+        self.final_confusion_matrix = cm_arr.copy()
+        self.final_classification_report = dict(report)
+
+        if is_new_bta or self.bta_confusion_matrix is None:
+            self.bta_confusion_matrix = cm_arr.copy()
+            self.bta_classification_report = dict(report)
+
+        return report
 
     def record_parameter_dynamics(
         self,
@@ -692,6 +866,14 @@ class FLMetricsRecorder:
             "bta_round": self.bta_round if self.bta > 0 else None,
             "local_test_enabled": self.local_test_enabled,
         }
+        if self.bta_classification_report is not None:
+            summary["bta_precision"] = round(float(self.bta_classification_report["precision"]), 6)
+            summary["bta_recall"] = round(float(self.bta_classification_report["recall"]), 6)
+            summary["bta_f1_score"] = round(float(self.bta_classification_report["f1_score"]), 6)
+        if self.final_classification_report is not None:
+            summary["final_precision"] = round(float(self.final_classification_report["precision"]), 6)
+            summary["final_recall"] = round(float(self.final_classification_report["recall"]), 6)
+            summary["final_f1_score"] = round(float(self.final_classification_report["f1_score"]), 6)
         if self.proximal_mu is not None:
             summary["proximal_mu"] = self.proximal_mu
         return summary
@@ -778,6 +960,10 @@ class FLMetricsRecorder:
 
         # 3. round_metrics.csv
         round_csv_path = os.path.join(save_dir, "round_metrics.csv")
+        has_cls_cols = any(
+            ("eval_precision" in r or "eval_recall" in r or "eval_f1_score" in r)
+            for r in self.round_records
+        ) or bool(self.eval_classification_history)
         round_columns = [
             "round",
             "round_time_seconds",
@@ -787,6 +973,10 @@ class FLMetricsRecorder:
             "train_accuracy_avg",
             "eval_loss",
             "eval_accuracy",
+        ]
+        if has_cls_cols:
+            round_columns.extend(["eval_precision", "eval_recall", "eval_f1_score"])
+        round_columns.extend([
             "mcta",
             "mctl",
             "bmcta",
@@ -804,15 +994,18 @@ class FLMetricsRecorder:
             "ping_ms_avg",
             "ping_ms_min",
             "ping_ms_max",
-        ]
+        ])
         if self.round_records:
             if pd is not None:
                 df_rounds = pd.DataFrame(self.round_records)
-                df_rounds.to_csv(round_csv_path, index=False)
+                ordered_cols = [c for c in round_columns if c in df_rounds.columns] + [
+                    c for c in df_rounds.columns if c not in round_columns
+                ]
+                df_rounds[ordered_cols].to_csv(round_csv_path, index=False)
             else:
                 import csv
                 with open(round_csv_path, "w", newline="", encoding="utf-8") as f:
-                    writer = csv.DictWriter(f, fieldnames=round_columns)
+                    writer = csv.DictWriter(f, fieldnames=round_columns, extrasaction="ignore")
                     writer.writeheader()
                     writer.writerows(self.round_records)
         else:
@@ -1202,6 +1395,50 @@ class FLMetricsRecorder:
             },
         }
 
+        if self.bta_classification_report is not None:
+            full_results["summary"]["bta_precision"] = round(
+                float(self.bta_classification_report["precision"]), 6
+            )
+            full_results["summary"]["bta_recall"] = round(
+                float(self.bta_classification_report["recall"]), 6
+            )
+            full_results["summary"]["bta_f1_score"] = round(
+                float(self.bta_classification_report["f1_score"]), 6
+            )
+        if self.final_classification_report is not None:
+            full_results["summary"]["final_precision"] = round(
+                float(self.final_classification_report["precision"]), 6
+            )
+            full_results["summary"]["final_recall"] = round(
+                float(self.final_classification_report["recall"]), 6
+            )
+            full_results["summary"]["final_f1_score"] = round(
+                float(self.final_classification_report["f1_score"]), 6
+            )
+
+        if self.bta_classification_report is not None or self.final_classification_report is not None:
+            bta_cls_round = (
+                int(self.bta_classification_report["round"])
+                if self.bta_classification_report is not None and "round" in self.bta_classification_report
+                else (int(self.bta_round) if self.bta_round > 0 else None)
+            )
+            full_results["classification_evaluation"] = {
+                "bta_round": bta_cls_round,
+                "bta_report": self.bta_classification_report,
+                "final_report": self.final_classification_report,
+                "local_test_enabled": self.local_test_enabled,
+                "per_round_metrics": [
+                    self.eval_classification_history[r]
+                    for r in sorted(self.eval_classification_history.keys())
+                ],
+            }
+
+        plot_basenames = [os.path.basename(p) for p in (plot_files or [])]
+        if "confusion_matrix.png" in plot_basenames:
+            full_results["artifacts"]["confusion_matrix_png"] = "confusion_matrix.png"
+        if "per_class_metrics.png" in plot_basenames:
+            full_results["artifacts"]["per_class_metrics_png"] = "per_class_metrics.png"
+
         if self.parameter_round_records:
             full_results["parameter_dynamics"] = {
                 "summary": {
@@ -1254,15 +1491,27 @@ class FLMetricsRecorder:
     # ───────────────────────────────────────────────────────────
 
     def generate_plots(self, save_dir: str) -> List[str]:
-        """Generate 5 rich comparison and diagnostic charts."""
+        """Generate rich comparison, diagnostic, and classification charts."""
         os.makedirs(save_dir, exist_ok=True)
-        if not self.round_records or not self.client_records:
-            return []
+        generated_plots: List[str] = []
 
-        generated_plots = []
-        client_ids = sorted(list(set(c["client_id"] for c in self.client_records)))
-        palette = plt.cm.tab10(np.linspace(0, 1, max(10, len(client_ids))))
-        client_color_map = {cid: palette[i % 10] for i, cid in enumerate(client_ids)}
+        if self.round_records and self.client_records:
+            client_ids = sorted(list(set(c["client_id"] for c in self.client_records)))
+            palette = plt.cm.tab10(np.linspace(0, 1, max(10, len(client_ids))))
+            client_color_map = {cid: palette[i % 10] for i, cid in enumerate(client_ids)}
+        else:
+            client_ids = []
+            client_color_map = {}
+
+        if not self.round_records or not self.client_records:
+            if self.bta_confusion_matrix is not None:
+                cm_p = self._plot_confusion_matrix(save_dir)
+                if cm_p:
+                    generated_plots.append(cm_p)
+                pc_p = self._plot_per_class_metrics(save_dir)
+                if pc_p:
+                    generated_plots.append(pc_p)
+            return generated_plots
 
         # -------------------------------------------------------------
         # 1. client_training_time_comparison.png
@@ -2030,7 +2279,168 @@ class FLMetricsRecorder:
             except Exception as e:
                 print(f"[MetricsRecorder] Error plotting parameter dynamics: {e}")
 
+        # Accumulated Confusion Matrix & Per-Class Metrics Plots (FedBN / FedBNS)
+        if self.bta_confusion_matrix is not None:
+            cm_plot_p = self._plot_confusion_matrix(save_dir)
+            if cm_plot_p:
+                generated_plots.append(cm_plot_p)
+            pc_plot_p = self._plot_per_class_metrics(save_dir)
+            if pc_plot_p:
+                generated_plots.append(pc_plot_p)
+
         return generated_plots
+
+    def _get_bta_class_names(self, num_classes: int) -> List[str]:
+        """Resolve class names for BTA classification plots."""
+        if self.dataset_name:
+            resolved = _resolve_medmnist_class_names(self.dataset_name, num_classes)
+            if resolved and not all(n.startswith("Class ") for n in resolved):
+                return resolved
+        if self.bta_classification_report and self.bta_classification_report.get("class_names"):
+            names = list(self.bta_classification_report["class_names"])
+            if len(names) == num_classes:
+                return names
+        return [f"Class {i}" for i in range(num_classes)]
+
+    @staticmethod
+    def _short_label(name: str, max_len: int = 22) -> str:
+        s = str(name)
+        return s if len(s) <= max_len else (s[: max_len - 3] + "...")
+
+    def _plot_confusion_matrix(self, save_dir: str) -> Optional[str]:
+        """Generate annotated confusion matrix heatmap at the BTA round."""
+        if self.bta_confusion_matrix is None:
+            return None
+        try:
+            cm = np.asarray(self.bta_confusion_matrix, dtype=np.int64)
+            num_classes = int(cm.shape[0])
+            class_names = [self._short_label(n) for n in self._get_bta_class_names(num_classes)]
+            report = self.bta_classification_report or compute_metrics_from_confusion_matrix(cm)
+            bta_rnd = report.get("round", self.bta_round)
+
+            row_sums = cm.sum(axis=1, keepdims=True)
+            cm_norm = np.divide(
+                cm.astype(np.float64),
+                row_sums,
+                out=np.zeros_like(cm, dtype=np.float64),
+                where=row_sums > 0,
+            )
+
+            fig_dim = max(7.0, min(14.0, 0.85 * num_classes + 2.5))
+            fig, ax = plt.subplots(figsize=(fig_dim, fig_dim * 0.88))
+            im = ax.imshow(cm_norm, interpolation="nearest", cmap="Blues", vmin=0.0, vmax=1.0)
+            cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            cbar.set_label("Row-Normalized Recall", fontsize=10)
+
+            ticks = np.arange(num_classes)
+            ax.set_xticks(ticks)
+            ax.set_yticks(ticks)
+            ax.set_xticklabels(class_names, rotation=40, ha="right", fontsize=9)
+            ax.set_yticklabels(class_names, fontsize=9)
+
+            font_sz = 8 if num_classes <= 10 else 6.5
+            for i in range(num_classes):
+                for j in range(num_classes):
+                    val = int(cm[i, j])
+                    pct = cm_norm[i, j] * 100.0
+                    txt_color = "white" if cm_norm[i, j] > 0.55 else "#1a252f"
+                    label_str = f"{val}\n({pct:.1f}%)" if num_classes <= 10 else f"{val}"
+                    ax.text(
+                        j, i, label_str,
+                        ha="center", va="center",
+                        color=txt_color, fontsize=font_sz, fontweight="bold" if i == j else "normal",
+                    )
+
+            ds_part = f" | {self.dataset_name.upper()}" if self.dataset_name else ""
+            ax.set_title(
+                f"{self.strategy_name.upper()}{ds_part} — Confusion Matrix (BTA Round {bta_rnd})\n"
+                f"Acc: {report['accuracy']*100:.2f}% | Macro F1: {report['f1_score']:.4f} | N={report['total_samples']:,}",
+                fontsize=12,
+                fontweight="bold",
+                pad=12,
+            )
+            ax.set_xlabel("Predicted Label", fontsize=11, fontweight="bold")
+            ax.set_ylabel("True Label", fontsize=11, fontweight="bold")
+
+            plt.tight_layout()
+            out_p = os.path.join(save_dir, "confusion_matrix.png")
+            plt.savefig(out_p, dpi=150, bbox_inches="tight")
+            plt.close(fig)
+            return out_p
+        except Exception as e:
+            print(f"[MetricsRecorder] Error plotting confusion matrix: {e}")
+            return None
+
+    def _plot_per_class_metrics(self, save_dir: str) -> Optional[str]:
+        """Generate grouped bar chart of Precision, Recall, and F1-Score per class at BTA round."""
+        if self.bta_confusion_matrix is None:
+            return None
+        try:
+            cm = np.asarray(self.bta_confusion_matrix, dtype=np.int64)
+            num_classes = int(cm.shape[0])
+            class_names = [self._short_label(n) for n in self._get_bta_class_names(num_classes)]
+            report = self.bta_classification_report or compute_metrics_from_confusion_matrix(cm)
+            bta_rnd = report.get("round", self.bta_round)
+
+            prec = report["precision_class"]
+            rec = report["recall_class"]
+            f1 = report["f1_score_class"]
+
+            x = np.arange(num_classes)
+            width = 0.26
+
+            fig_w = max(9.0, min(16.0, 1.05 * num_classes + 3.0))
+            fig, ax = plt.subplots(figsize=(fig_w, 5.8))
+            bars_p = ax.bar(x - width, prec, width, label=f"Precision (Macro: {report['precision']:.4f})", color="#2563eb", alpha=0.9, edgecolor="black", linewidth=0.4)
+            bars_r = ax.bar(x, rec, width, label=f"Recall (Macro: {report['recall']:.4f})", color="#16a34a", alpha=0.9, edgecolor="black", linewidth=0.4)
+            bars_f = ax.bar(x + width, f1, width, label=f"F1-Score (Macro: {report['f1_score']:.4f})", color="#ea580c", alpha=0.9, edgecolor="black", linewidth=0.4)
+
+            if num_classes <= 12:
+                for bars in (bars_p, bars_r, bars_f):
+                    for bar in bars:
+                        h = bar.get_height()
+                        ax.annotate(
+                            f"{h:.2f}",
+                            xy=(bar.get_x() + bar.get_width() / 2.0, h),
+                            xytext=(0, 2),
+                            textcoords="offset points",
+                            ha="center",
+                            va="bottom",
+                            fontsize=7.0,
+                        )
+
+            ax.axhline(
+                y=report["f1_score"],
+                color="#9a3412",
+                linestyle="--",
+                linewidth=1.3,
+                alpha=0.8,
+                label=f"Macro F1 Avg ({report['f1_score']:.4f})",
+            )
+
+            ax.set_xticks(x)
+            ax.set_xticklabels(class_names, rotation=30, ha="right", fontsize=9.5)
+            ax.set_ylim(0.0, 1.12)
+            ax.set_ylabel("Score", fontsize=11, fontweight="bold")
+            ax.set_xlabel("Class", fontsize=11, fontweight="bold")
+            ds_part = f" | {self.dataset_name.upper()}" if self.dataset_name else ""
+            ax.set_title(
+                f"{self.strategy_name.upper()}{ds_part} — Per-Class Precision / Recall / F1 (BTA Round {bta_rnd})",
+                fontsize=12.5,
+                fontweight="bold",
+                pad=12,
+            )
+            ax.grid(axis="y", linestyle="--", alpha=0.55)
+            ax.legend(loc="lower right", frameon=True, fontsize=9)
+
+            plt.tight_layout()
+            out_p = os.path.join(save_dir, "per_class_metrics.png")
+            plt.savefig(out_p, dpi=150, bbox_inches="tight")
+            plt.close(fig)
+            return out_p
+        except Exception as e:
+            print(f"[MetricsRecorder] Error plotting per-class metrics: {e}")
+            return None
 
     def plot_parameter_changes(self, save_dir: str) -> Optional[str]:
         """Generate a 4-panel publication-grade plot of parameter updates and client weight drift."""
@@ -2104,11 +2514,24 @@ class FLMetricsRecorder:
         """Save all CSV files, comparison plots, and rich fl_results.json."""
         os.makedirs(save_dir, exist_ok=True)
 
-        # 1. Resolve model metadata if passed via extra_metadata or inferrable
+        # 1. Resolve model & dataset metadata if passed via extra_metadata or inferrable
         if extra_metadata:
             m_name = extra_metadata.get("model") or extra_metadata.get("model_name")
             if m_name and not self.model_name:
                 self.set_model_info(model_name=m_name)
+            ds_name = extra_metadata.get("dataset") or extra_metadata.get("dataset_name")
+            if ds_name and not self.dataset_name:
+                self.dataset_name = str(ds_name).lower().strip()
+                # Refresh generic class names on stored classification reports if applicable
+                for rep in (self.bta_classification_report, self.final_classification_report):
+                    if isinstance(rep, dict) and isinstance(rep.get("per_class"), list):
+                        n_cls = len(rep["per_class"])
+                        resolved = _resolve_medmnist_class_names(self.dataset_name, n_cls)
+                        if resolved and not all(n.startswith("Class ") for n in resolved):
+                            rep["class_names"] = resolved
+                            for idx, pc_item in enumerate(rep["per_class"]):
+                                if idx < len(resolved):
+                                    pc_item["class_name"] = resolved[idx]
 
         # 2. Check for checkpoint files (.pth) already saved on disk
         best_pth = os.path.join(save_dir, "best_model.pth")

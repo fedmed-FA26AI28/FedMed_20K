@@ -43,6 +43,11 @@ def parse_image_size(img_size: Union[int, str, None]) -> int:
     return val
 
 
+def _repeat_grayscale_to_rgb(x: torch.Tensor) -> torch.Tensor:
+    """Repeat a single-channel tensor across 3 RGB channels (picklable for Windows multiprocessing)."""
+    return x.repeat(3, 1, 1)
+
+
 def get_medmnist_datasets(
     dataset_name: str = "bloodmnist",
     download: bool = True,
@@ -94,7 +99,7 @@ def get_medmnist_datasets(
     # 1. Validation & Test transform: strictly deterministic (no augmentation)
     val_test_list = [transforms.ToTensor()]
     if n_channels == 1:
-        val_test_list.append(transforms.Lambda(lambda x: x.repeat(3, 1, 1)))
+        val_test_list.append(transforms.Lambda(_repeat_grayscale_to_rgb))
     val_test_list.append(transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]))
     val_test_transform = transforms.Compose(val_test_list)
 
@@ -108,7 +113,7 @@ def get_medmnist_datasets(
             
     train_list.append(transforms.ToTensor())
     if n_channels == 1:
-        train_list.append(transforms.Lambda(lambda x: x.repeat(3, 1, 1)))
+        train_list.append(transforms.Lambda(_repeat_grayscale_to_rgb))
     train_list.append(transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]))
     train_transform = transforms.Compose(train_list)
 
@@ -143,9 +148,17 @@ def get_medmnist_dataloaders(
         crop_padding=crop_padding,
         img_size=img_size,
     )
-    train_loader = DataLoader(dataset=train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-    val_loader = DataLoader(dataset=val_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-    test_loader = DataLoader(dataset=test_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    resolved_bs = int(batch_size)
+    drop_last_train = len(train_dataset) > resolved_bs and (len(train_dataset) % resolved_bs == 1)
+    train_loader = DataLoader(
+        dataset=train_dataset,
+        batch_size=resolved_bs,
+        shuffle=True,
+        drop_last=drop_last_train,
+        num_workers=num_workers,
+    )
+    val_loader = DataLoader(dataset=val_dataset, batch_size=resolved_bs, shuffle=False, num_workers=num_workers)
+    test_loader = DataLoader(dataset=test_dataset, batch_size=resolved_bs, shuffle=False, num_workers=num_workers)
     return train_loader, val_loader, test_loader, num_classes
 
 

@@ -4,18 +4,21 @@ import torch
 import torch.nn as nn
 from typing import Tuple
 
-from models.utils import (
-    get_parameters,
-    set_parameters,
-    count_parameters,
-    get_bn_mask,
-    get_buffer_mask,
-    get_var_buffer_mask,
-    set_parameters_fedbn,
-    is_bn_key,
-)
-from models.baseline import BaselineCNN, ClassicCNN, PaperCNN
-from models.baseline_bn import BaselineBN, BaselineCNN_BN, ClassicBN, PaperBN
+from models.utils import count_parameters
+from models.baseline import BaselineCNN
+from models.baseline_bn import BaselineBN
+from models.mobilenet_v3 import build_mobilenet_v3_small
+
+MODEL_CHOICES = [
+    "baseline",
+    "paper",
+    "classic_cnn",
+    "baseline_bn",
+    "baselinecnn_bn",
+    "classic_bn",
+    "mobilenet_v3_small",
+    "mobilenetv3_small",
+]
 
 
 def set_seed(seed: int = 42) -> None:
@@ -36,10 +39,11 @@ def get_model(
     input_size: Tuple[int, int] = (28, 28),
 ) -> nn.Module:
     """Factory function to instantiate models by name.
-    
+
     Supported options:
       - 'baseline_bn' (default): Classic 4-layer CNN with BatchNorm (~570K parameters).
       - 'baseline' / 'paper' / 'classic_cnn': Classic 4-layer CNN from FedSLD paper (Luo & Wu 2022) without BatchNorm (~570K parameters).
+      - 'mobilenet_v3_small' / 'mobilenetv3_small' / 'mobilenet_v3' / 'mobilenetv3': MobileNetV3-Small trained from scratch.
     """
     key = str(model_name).lower().strip().replace("-", "_")
     if key in ("baseline_bn", "baselinecnn_bn", "baseline_cnn_bn", "classic_bn", "paper_bn"):
@@ -54,7 +58,14 @@ def get_model(
             in_channels=in_channels,
             input_size=input_size,
         )
+    elif key in ("mobilenet_v3_small", "mobilenetv3_small", "mobilenet_v3", "mobilenetv3"):
+        return build_mobilenet_v3_small(
+            num_classes=num_classes,
+            in_channels=in_channels,
+            input_size=input_size,
+        )
     else:
         raise ValueError(
-            f"Unknown model name '{model_name}'. Available options: 'baseline_bn', 'baseline'."
+            f"Unknown model name '{model_name}'. Available options: "
+            "'baseline_bn', 'baseline', 'mobilenet_v3_small'."
         )

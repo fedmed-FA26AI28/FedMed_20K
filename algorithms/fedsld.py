@@ -78,7 +78,7 @@ class FedSLDStrategy(FedStrategyBase):
         fedsld_epsilon: float = 1e-6,
         fedsld_reduction: str = "mean",
         num_classes: Optional[int] = None,
-        early_stop_patience: int = 0,
+        early_stop_patience: int = 10,
         early_stop_metric: str = "accuracy",
         metrics_recorder=None,
         local_test: bool = False,

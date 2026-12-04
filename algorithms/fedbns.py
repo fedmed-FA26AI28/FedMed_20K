@@ -24,6 +24,7 @@ from logging import INFO, WARNING
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+import torch
 import torch.nn as nn
 from flwr.common import (
     FitRes,
@@ -35,10 +36,11 @@ from flwr.common import (
 from flwr.common.logger import log
 from flwr.server.client_proxy import ClientProxy
 
-from algorithms.base import (
-    FedStrategyBase,
-    _format_device_details,
-    _weighted_average_metrics,
+from algorithms.base import FedStrategyBase
+from algorithms.fedbn import (
+    _accumulate_eval_confusion_matrix,
+    _cache_client_bn_states,
+    _default_fedbn_eval_metrics_aggregation,
 )
 from models.utils import (
     get_bn_mask,
@@ -47,6 +49,9 @@ from models.utils import (
     get_var_buffer_mask,
 )
 from monitoring.metrics import FLMetricsRecorder
+
+
+_default_fedbns_eval_metrics_aggregation = _default_fedbn_eval_metrics_aggregation
 
 
 def _fedbn_scaffold_aggregate(
@@ -214,6 +219,9 @@ class FedBNSStrategy(FedStrategyBase):
                 "layers, buffer masks, and control variate shapes. Please pass model=<model_instance>."
             )
 
+        if "evaluate_metrics_aggregation_fn" not in kwargs or kwargs["evaluate_metrics_aggregation_fn"] is None:
+            kwargs["evaluate_metrics_aggregation_fn"] = _default_fedbns_eval_metrics_aggregation
+
         super().__init__(
             early_stop_patience=early_stop_patience,
             early_stop_metric=early_stop_metric,
@@ -237,6 +245,13 @@ class FedBNSStrategy(FedStrategyBase):
             np.zeros_like(arr, dtype=np.float64) for arr in initial_ndarrays
         ]
         self._current_global_params: Optional[List[np.ndarray]] = None
+
+        self._sd_keys: List[str] = list(model.state_dict().keys())
+        self._bn_key_indices: List[Tuple[int, str]] = [
+            (idx, k) for idx, (k, is_bn) in enumerate(zip(self._sd_keys, self.bn_mask)) if is_bn
+        ]
+        self._latest_client_bn_states: Dict[str, Dict[str, torch.Tensor]] = {}
+        self._best_client_bn_states: Dict[str, Dict[str, torch.Tensor]] = {}
 
     def configure_fit(self, server_round: int, parameters: Parameters, client_manager):
         """Append server control variates c to global model parameters (2M arrays total)."""
@@ -285,7 +300,20 @@ class FedBNSStrategy(FedStrategyBase):
             return None, {}
 
         if self._current_global_params is None:
-            return None, {}
+            if self.model is not None:
+                self._current_global_params = get_parameters(self.model)
+            else:
+                return None, {}
+
+        # Cache latest per-client local BN states on server for Multi-BN checkpointing.
+        # CRITICAL: FedBNS client payload has 2 * num_layers arrays (y_i + delta_c_i),
+        # so always slice arrays[:num_layers] before indexing BN layers.
+        _cache_client_bn_states(
+            results=results,
+            bn_key_indices=self._bn_key_indices,
+            num_layers=len(self._current_global_params),
+            target_store=self._latest_client_bn_states,
+        )
 
         aggregated_model, new_server_c, stats = _fedbn_scaffold_aggregate(
             results=results,
@@ -318,6 +346,7 @@ class FedBNSStrategy(FedStrategyBase):
             results=results,
             failures=failures,
         )
+        self._current_global_params = aggregated_model
 
         log(
             INFO,
@@ -330,6 +359,77 @@ class FedBNSStrategy(FedStrategyBase):
         )
 
         return parameters_aggregated, metrics_aggregated
+
+    def check_early_stopping(
+        self,
+        server_round: int,
+        metrics: Dict[str, Any],
+        loss: Optional[float] = None,
+        parameters: Optional[Parameters] = None,
+    ) -> bool:
+        """Snapshot best client BN states whenever early stopping records a new best round."""
+        prev_best_round = self._best_round
+        stopped = super().check_early_stopping(
+            server_round=server_round,
+            metrics=metrics,
+            loss=loss,
+            parameters=parameters,
+        )
+        if (
+            self._best_round == server_round
+            and (server_round != prev_best_round or not self._best_client_bn_states)
+            and self._latest_client_bn_states
+        ):
+            self._best_client_bn_states = {
+                cid: {k: v.detach().cpu().clone() for k, v in bn_sd.items()}
+                for cid, bn_sd in self._latest_client_bn_states.items()
+            }
+        return stopped
+
+    def get_best_client_bn_states(self) -> Dict[str, Dict[str, torch.Tensor]]:
+        """Return deep-cloned client BN states from the best round (fallback to latest)."""
+        source = (
+            self._best_client_bn_states
+            if self._best_client_bn_states
+            else self._latest_client_bn_states
+        )
+        return {
+            cid: {k: v.detach().cpu().clone() for k, v in bn_sd.items()}
+            for cid, bn_sd in source.items()
+        }
+
+    def get_latest_client_bn_states(self) -> Dict[str, Dict[str, torch.Tensor]]:
+        """Return deep-cloned client BN states from the most recent fit round."""
+        return {
+            cid: {k: v.detach().cpu().clone() for k, v in bn_sd.items()}
+            for cid, bn_sd in self._latest_client_bn_states.items()
+        }
+
+    def aggregate_evaluate(
+        self,
+        server_round: int,
+        results: List[Tuple[ClientProxy, Any]],
+        failures: List[Union[Tuple[ClientProxy, Any], BaseException]],
+    ) -> Tuple[Optional[float], Dict[str, Scalar]]:
+        """Aggregate client evaluations and accumulate global confusion matrix for P/R/F1."""
+        prev_bta = self.recorder.bta
+        prev_bta_round = self.recorder.bta_round
+
+        loss_aggregated, metrics_aggregated = super().aggregate_evaluate(
+            server_round, results, failures
+        )
+
+        metrics_aggregated = _accumulate_eval_confusion_matrix(
+            recorder=self.recorder,
+            results=results,
+            server_round=server_round,
+            prev_bta=prev_bta,
+            prev_bta_round=prev_bta_round,
+            metrics_aggregated=metrics_aggregated,
+            strategy_tag="FedBNS",
+        )
+
+        return loss_aggregated, metrics_aggregated
 
     def configure_evaluate(
         self, server_round: int, parameters: Parameters, client_manager

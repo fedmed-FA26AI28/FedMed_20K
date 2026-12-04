@@ -29,7 +29,7 @@ STRATEGIES = [
     "fedsol",
     "fedswitch",
 ]
-MODELS = ["baseline_bn", "baseline"]
+MODELS = ["baseline_bn", "baseline", "mobilenet_v3_small"]
 LR_MODES = ["fixed", "client_loss", "server_decay"]
 OPTIMIZERS = ["sgd", "adam", "adamw"]
 PARTITION_MODES = ["practical", "dirichlet_0.1", "dirichlet_0.3", "pathological"]
@@ -443,6 +443,7 @@ def generate_partition_subprocess(
     seed: int = 42,
     local_test: bool = True,
     python_exe: Optional[str] = None,
+    img_size: int = 28,
 ) -> Tuple[bool, str]:
     """Invoke experiments.run_partition in a child process to generate the target partition."""
     exe = python_exe or get_default_venv_path()
@@ -454,6 +455,7 @@ def generate_partition_subprocess(
         "--partition_mode", partition_mode,
         "--num_clients", str(num_clients),
         "--seed", str(seed),
+        "--img_size", str(parse_image_size(img_size)),
     ]
     if local_test:
         cmd.append("--local_test")

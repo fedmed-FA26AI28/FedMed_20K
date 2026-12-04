@@ -13,7 +13,6 @@ import glob
 import json
 import os
 import re
-import signal
 import socket
 import subprocess
 import sys
@@ -226,11 +225,13 @@ def ensure_partition_exists(
     seed: int = 42,
     partition_dir: str = "data/partitions",
     local_test: bool = False,
+    img_size: int = 28,
 ) -> Path:
     """Ensure partition JSON exists for (dataset_name, partition_mode, num_clients).
 
     If missing or lacking local_test when local_test is requested, automatically generates the partition.
     """
+    resolved_img_size = parse_image_size(img_size)
     part_dir = Path(partition_dir)
     part_dir.mkdir(parents=True, exist_ok=True)
     part_file = get_partition_path(
@@ -247,9 +248,13 @@ def ensure_partition_exists(
             return part_file
         print(f"\n[Partition] Existing partition {part_file.name} lacks local test partition. Regenerating with local_test=True...")
     else:
-        print(f"\n[Partition] Missing partition: {part_file.name}. Generating automatically (local_test={local_test})...")
+        print(f"\n[Partition] Missing partition: {part_file.name}. Generating automatically (local_test={local_test}, img_size={resolved_img_size}x{resolved_img_size})...")
 
-    train_dataset, _, test_dataset, _ = get_medmnist_datasets(dataset_name=dataset_name, download=True)
+    train_dataset, _, test_dataset, _ = get_medmnist_datasets(
+        dataset_name=dataset_name,
+        download=True,
+        img_size=resolved_img_size,
+    )
     target_test_dataset = test_dataset if local_test else None
     
     if partition_mode == "pathological":
@@ -294,6 +299,7 @@ def ensure_partition_exists(
         test_dataset=test_dataset if local_test else None,
         test_indices=test_partition if local_test else None,
         save_dir=str(part_dir),
+        img_size=resolved_img_size,
     )
     plot_path = get_partition_plot_path(
         dataset_name=dataset_name,
@@ -358,9 +364,9 @@ def run_single_experiment(
     local_test: bool = False,
     model: str = "baseline_bn",
     seed: int = 42,
-    optimizer: str = "adam",
-    momentum: float = 0.0,
-    weight_decay: float = 0.0,
+    optimizer: str = "sgd",
+    momentum: float = 0.9,
+    weight_decay: float = 1e-4,
     augment: bool = True,
     random_crop: bool = True,
     random_flip: bool = True,
@@ -641,6 +647,7 @@ def run_single_experiment(
                         if (
                             "Global Evaluation" in clean_line
                             or "Distributed Client Evaluation" in clean_line
+                            or "Macro Precision:" in clean_line
                             or ("Loss:" in clean_line and "Accuracy:" in clean_line)
                         ):
                             print(f"  [Progress] {clean_line}")
@@ -766,9 +773,11 @@ def run_single_experiment(
                 "strategy": strategy,
                 "partition_mode": partition_mode,
                 "dataset": dataset_name,
+                "img_size": int(resolved_img_size),
                 "model": model,
                 "optimizer": optimizer,
                 "momentum": momentum,
+                "weight_decay": weight_decay,
                 "seed": seed,
                 "num_clients": num_clients,
                 "rounds_requested": rounds,
@@ -801,6 +810,12 @@ def run_single_experiment(
                 "run_dir": str(run_dir),
                 "rounds_history": rounds_history,
             }
+            if summary.get("bta_precision") is not None:
+                run_metrics["bta_precision"] = float(summary["bta_precision"])
+            if summary.get("bta_recall") is not None:
+                run_metrics["bta_recall"] = float(summary["bta_recall"])
+            if summary.get("bta_f1_score") is not None:
+                run_metrics["bta_f1_score"] = float(summary["bta_f1_score"])
             if local_test and run_metrics.get("bmcta") is not None:
                 bmcta_loss_str = f"BMCTA Loss: {run_metrics['bmcta_loss']:.4f} | " if run_metrics.get("bmcta_loss") is not None else ""
                 bmcta_str = f"BMCTA: {run_metrics['bmcta']*100:.2f}% (R{run_metrics.get('bmcta_round', 0)}) | {bmcta_loss_str}"
@@ -850,9 +865,11 @@ def run_single_experiment(
         "strategy": strategy,
         "partition_mode": partition_mode,
         "dataset": dataset_name,
+        "img_size": int(resolved_img_size),
         "model": model,
         "optimizer": optimizer,
         "momentum": momentum,
+        "weight_decay": weight_decay,
         "seed": seed,
         "num_clients": num_clients,
         "rounds_requested": rounds,
@@ -895,6 +912,10 @@ STRATEGY_COLORS = {
     "proposed": "#0891b2",
     "fedsld": "#d97706",
     "fed_sld": "#d97706",
+    "fedsol": "#e11d48",
+    "fed_sol": "#e11d48",
+    "fedswitch": "#7c3aed",
+    "fed_switch": "#7c3aed",
 }
 
 STRATEGY_MARKERS = {
@@ -909,6 +930,10 @@ STRATEGY_MARKERS = {
     "proposed": "P",
     "fedsld": "d",
     "fed_sld": "d",
+    "fedsol": "^",
+    "fed_sol": "^",
+    "fedswitch": "X",
+    "fed_switch": "X",
 }
 
 
@@ -1098,7 +1123,9 @@ def generate_markdown_report(
         "",
         f"**Generated At:** {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
         (f"**Run Name:** `{sim_config['name']}` | " if sim_config.get("name") else "") +
-        f"**Model:** `{sim_config.get('model', 'baseline_bn')}` | **Seed:** `{sim_config.get('seed', 42)}` | "
+        f"**Model:** `{sim_config.get('model', 'baseline_bn')}` | "
+        f"**Image Size:** `{sim_config.get('img_size', 28)}x{sim_config.get('img_size', 28)}` | "
+        f"**Seed:** `{sim_config.get('seed', 42)}` | "
         f"**Rounds:** {sim_config.get('rounds')} | **Clients:** {sim_config.get('num_clients')} | "
         f"**Local Epochs:** {sim_config.get('local_epochs')} | **LR Mode:** `{sim_config.get('lr_mode')}` | "
         f"**Local Test:** `{'Enabled' if sim_config.get('local_test') else 'Disabled'}`  ",
@@ -1217,7 +1244,17 @@ def main():
     parser.add_argument("--client_cpu_threads", type=int, default=None)
     parser.add_argument("--server_eval", dest="server_eval", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--local_test", dest="local_test", action=argparse.BooleanOptionalAction, default=None, help="Partition test set across clients and track BMCTA/BTA")
-    parser.add_argument("--model", type=str, default=None, choices=["baseline", "paper", "classic_cnn", "baseline_bn", "baselinecnn_bn", "classic_bn"], help="Model architecture ('baseline_bn' or 'baseline')")
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        choices=[
+            "baseline", "paper", "classic_cnn",
+            "baseline_bn", "baselinecnn_bn", "classic_bn",
+            "mobilenet_v3_small", "mobilenetv3_small",
+        ],
+        help="Model architecture ('baseline_bn', 'baseline', 'mobilenet_v3_small')",
+    )
     parser.add_argument("--optimizer", type=str, default=None, choices=["adam", "sgd", "adamw"], help="Optimizer type ('adam', 'sgd', or 'adamw')")
     parser.add_argument("--momentum", type=float, default=None, help="Momentum for SGD optimizer")
     parser.add_argument("--weight_decay", type=float, default=None, help="Weight decay penalty")
@@ -1306,10 +1343,10 @@ def main():
     local_test = args.local_test if args.local_test is not None else cfg.get("local_test", False)
     device_type = cfg.get("device_type", "pc")
     save_client_metrics = cfg.get("save_client_metrics", True)
-    model = args.model if args.model is not None else cfg.get("model", "baseline")
+    model = args.model if args.model is not None else cfg.get("model", "baseline_bn")
     optimizer = args.optimizer if args.optimizer is not None else cfg.get("optimizer", "sgd")
-    momentum = args.momentum if args.momentum is not None else cfg.get("momentum", 0.0)
-    weight_decay = args.weight_decay if args.weight_decay is not None else cfg.get("weight_decay", 0.0)
+    momentum = args.momentum if args.momentum is not None else cfg.get("momentum", 0.9)
+    weight_decay = args.weight_decay if args.weight_decay is not None else cfg.get("weight_decay", 1e-4)
     seed = args.seed if args.seed is not None else cfg.get("seed", 42)
     augment = args.augment if args.augment is not None else cfg.get("augment", True)
     random_crop = args.random_crop if args.random_crop is not None else cfg.get("random_crop", True)
@@ -1392,7 +1429,14 @@ def main():
     partition_map: Dict[Tuple[str, str], Path] = {}
     for d in datasets:
         for p in partitions:
-            p_path = ensure_partition_exists(dataset_name=d, partition_mode=p, num_clients=num_clients, seed=seed, local_test=local_test)
+            p_path = ensure_partition_exists(
+                dataset_name=d,
+                partition_mode=p,
+                num_clients=num_clients,
+                seed=seed,
+                local_test=local_test,
+                img_size=img_size,
+            )
             partition_map[(d, p)] = p_path
 
     results_list: List[Dict[str, Any]] = []
@@ -1546,6 +1590,7 @@ def main():
         sim_config={
             "name": run_name,
             "model": model,
+            "img_size": int(img_size),
             "seed": seed,
             "rounds": rounds,
             "num_clients": num_clients,

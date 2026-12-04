@@ -45,8 +45,10 @@ STRATEGY_REGISTRY = {
     "fed_sld": FedSLDStrategy,
     # FedSOL (Stabilized Orthogonal Learning - CVPR 2024)
     "fedsol": FedSOLStrategy,
+    "fed_sol": FedSOLStrategy,
     # FedSwitch (Balanced Aggregation via Private DP Histogram - MICCAI 2026)
     "fedswitch": FedSwitchStrategy,
+    "fed_switch": FedSwitchStrategy,
 }
 
 

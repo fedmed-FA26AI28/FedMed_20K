@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import datetime
 import json
+import math
 import os
 import random
 import threading
@@ -16,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torchvision.transforms as transforms
 from medmnist import INFO
 from PIL import Image
@@ -24,14 +26,24 @@ from torch.utils.data import DataLoader
 
 from datasets.medmnist_code import (
     SUPPORTED_DATASETS,
-    SUPPORTED_IMAGE_SIZES,
     get_medmnist_datasets,
     parse_image_size,
 )
 from models.baseline_bn import BaselineBN
 from models.factory import count_parameters, get_model
+from models.multi_bn import (
+    DEFAULT_ROUTING_MODE,
+    ROUTING_MODES,
+    MultiBNWrapper,
+    is_multi_bn_checkpoint,
+    sort_client_ids,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+_BASELINE_BN_ALIASES = frozenset(
+    {"baseline_bn", "baselinecnn_bn", "baseline_cnn_bn", "classic_bn", "paper_bn"}
+)
 
 CLASS_COUNT_TO_DATASET: Dict[int, str] = {
     8: "bloodmnist",
@@ -111,6 +123,11 @@ class CheckpointInspection:
     checkpoint_format: str
     extra_meta: Dict[str, Any] = field(default_factory=dict)
     img_size: int = 28
+    is_multi_bn: bool = False
+    num_bn_clients: int = 0
+    bn_client_ids: List[str] = field(default_factory=list)
+    default_routing_mode: str = DEFAULT_ROUTING_MODE
+    img_size_fixed: bool = True
 
 
 @dataclass
@@ -129,6 +146,7 @@ class SinglePredictionResult:
     image_source: str
     preview_image: Any
     img_size: int = 28
+    routing_info: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -160,6 +178,7 @@ class DatasetEvaluationResult:
     elapsed_seconds: float
     samples_per_sec: float
     img_size: int = 28
+    routing_info: Optional[Dict[str, Any]] = None
 
 
 def get_dataset_n_channels(dataset_name: str) -> int:
@@ -192,18 +211,40 @@ def get_class_names(dataset_name: str, num_classes: Optional[int] = None) -> Tup
 
 
 def _read_sibling_fl_results_meta(ckpt_path: Path) -> Dict[str, Any]:
-    """Read dataset/model hints from sibling fl_results.json if present."""
-    for parent in (ckpt_path.parent, ckpt_path.parent.parent):
-        candidate = parent / "fl_results.json"
-        if candidate.is_file():
+    """Read dataset/model/img_size hints from sibling fl_results.json or centralized_results.json."""
+    candidate_parents: List[Path] = []
+    cur = ckpt_path.parent
+    for _ in range(3):
+        if cur not in candidate_parents:
+            candidate_parents.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    for parent in candidate_parents:
+        for fname in ("fl_results.json", "centralized_results.json"):
+            candidate = parent / fname
+            if not candidate.is_file():
+                continue
             try:
                 with open(candidate, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                meta = data.get("metadata") if isinstance(data, dict) else None
+                if not isinstance(data, dict):
+                    continue
+                merged: Dict[str, Any] = {}
+                for sub_key in ("config", "hyperparameters", "dataset_info"):
+                    sub = data.get(sub_key)
+                    if isinstance(sub, dict):
+                        merged.update(sub)
+                for key in ("dataset", "model", "model_name", "img_size", "image_size", "strategy"):
+                    if key in data and data[key] is not None:
+                        merged[key] = data[key]
+                meta = data.get("metadata")
                 if isinstance(meta, dict):
-                    return meta
-                if isinstance(data, dict):
-                    return data
+                    merged.update(meta)
+                if merged:
+                    return merged
+                return data
             except Exception:
                 pass
     return {}
@@ -220,6 +261,8 @@ def _infer_dataset_from_path(ckpt_path: Path) -> Optional[str]:
 
 def _infer_model_from_path(ckpt_path: Path) -> Optional[str]:
     joined = "/".join(part.lower() for part in ckpt_path.parts)
+    if "mobilenet" in joined:
+        return "mobilenet_v3_small"
     if "baseline_bn" in joined or "fedbn" in joined or "fedbns" in joined:
         return "baseline_bn"
     if "baseline" in joined:
@@ -276,7 +319,7 @@ def discover_checkpoints(results_dir: Optional[Union[str, Path]] = None) -> List
                 if ds_hint not in SUPPORTED_DATASETS:
                     ds_hint = None
 
-            model_hint = sibling_meta.get("model") or _infer_model_from_path(full_path)
+            model_hint = sibling_meta.get("model") or sibling_meta.get("model_name") or _infer_model_from_path(full_path)
             modified_str = datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
 
             found.append(
@@ -297,16 +340,18 @@ def discover_checkpoints(results_dir: Optional[Union[str, Path]] = None) -> List
 
 
 def extract_state_dict_and_meta(raw_obj: Any) -> Tuple[Dict[str, torch.Tensor], str, Dict[str, Any]]:
-    """Unwrap raw state_dict, latest_state.pt, or wrapped checkpoint dictionaries."""
+    """Unwrap raw state_dict, latest_state.pt, Multi-BN, or wrapped checkpoint dictionaries."""
     if not isinstance(raw_obj, dict):
         raise ValueError(f"Unsupported checkpoint payload type: {type(raw_obj).__name__}")
 
     meta_keys = (
+        "wrapper_type",
         "schema_version",
         "client_id",
         "model_name",
         "model",
         "num_classes",
+        "in_channels",
         "img_size",
         "image_size",
         "strategy",
@@ -314,8 +359,15 @@ def extract_state_dict_and_meta(raw_obj: Any) -> Tuple[Dict[str, torch.Tensor], 
         "last_server_round",
         "best_eval_accuracy",
         "best_eval_round",
+        "best_round",
+        "default_routing_mode",
+        "num_clients",
+        "bn_keys",
     )
     extra_meta = {k: raw_obj[k] for k in meta_keys if k in raw_obj}
+
+    if is_multi_bn_checkpoint(raw_obj):
+        return raw_obj["model_state_dict"], "multi_bn", extra_meta
 
     if isinstance(raw_obj.get("model_state_dict"), dict):
         fmt = "latest_state" if "schema_version" in raw_obj or "last_server_round" in raw_obj else "wrapped"
@@ -329,39 +381,46 @@ def extract_state_dict_and_meta(raw_obj: Any) -> Tuple[Dict[str, torch.Tensor], 
         return raw_obj["model"], "wrapped", extra_meta
 
     tensor_entries = {k: v for k, v in raw_obj.items() if torch.is_tensor(v)}
-    if tensor_entries and len(tensor_entries) == len(raw_obj):
-        return tensor_entries, "state_dict", extra_meta
-
     if tensor_entries:
         return tensor_entries, "state_dict", extra_meta
 
     raise ValueError("Checkpoint does not contain a recognizable PyTorch state_dict.")
 
 
-def inspect_checkpoint(checkpoint_path: Union[str, Path]) -> CheckpointInspection:
-    """Load checkpoint onto CPU and inspect architecture, class count, and dataset hints."""
-    ckpt_path = Path(checkpoint_path).expanduser().resolve()
-    if not ckpt_path.is_file():
-        raise FileNotFoundError(f"Checkpoint file not found: {ckpt_path}")
-
-    raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+def _inspect_loaded_checkpoint(ckpt_path: Path, raw: Any) -> CheckpointInspection:
+    """Inspect an already-loaded checkpoint payload for architecture, class count, Multi-BN, and dataset hints."""
     sd, ckpt_format, extra_meta = extract_state_dict_and_meta(raw)
 
     keys = list(sd.keys())
-    has_bn = any(k.startswith("bn1.") or k.startswith("bn2.") for k in keys)
-    include_fc_bn = any(k.startswith("bn3.") for k in keys)
-    detected_model = "baseline_bn" if has_bn else "baseline"
-
     meta_model = extra_meta.get("model_name") or extra_meta.get("model")
-    if isinstance(meta_model, str) and meta_model.strip():
-        norm = meta_model.lower().strip().replace("-", "_")
-        if "bn" in norm and has_bn:
-            detected_model = "baseline_bn"
-        elif "bn" not in norm and not has_bn:
-            detected_model = "baseline"
+    meta_model_norm = (
+        meta_model.lower().strip().replace("-", "_")
+        if isinstance(meta_model, str) and meta_model.strip()
+        else ""
+    )
+
+    is_mobilenet = (
+        ("features.0.0.weight" in sd and "classifier.3.weight" in sd)
+        or meta_model_norm.startswith("mobilenet")
+    )
+
+    if is_mobilenet:
+        detected_model = "mobilenet_v3_small"
+        include_fc_bn = False
+    else:
+        has_bn = any(k.startswith("bn1.") or k.startswith("bn2.") for k in keys)
+        include_fc_bn = any(k.startswith("bn3.") for k in keys)
+        detected_model = "baseline_bn" if has_bn else "baseline"
+        if meta_model_norm:
+            if "bn" in meta_model_norm and has_bn:
+                detected_model = "baseline_bn"
+            elif "bn" not in meta_model_norm and not has_bn:
+                detected_model = "baseline"
 
     num_classes: Optional[int] = None
-    if "fc2.weight" in sd and sd["fc2.weight"].ndim == 2:
+    if is_mobilenet and "classifier.3.weight" in sd and sd["classifier.3.weight"].ndim == 2:
+        num_classes = int(sd["classifier.3.weight"].shape[0])
+    elif "fc2.weight" in sd and sd["fc2.weight"].ndim == 2:
         num_classes = int(sd["fc2.weight"].shape[0])
     else:
         for k in reversed(keys):
@@ -374,8 +433,12 @@ def inspect_checkpoint(checkpoint_path: Union[str, Path]) -> CheckpointInspectio
         raise ValueError("Could not determine num_classes from checkpoint weights.")
 
     in_channels = 3
-    if "conv1.weight" in sd and sd["conv1.weight"].ndim == 4:
+    if is_mobilenet and "features.0.0.weight" in sd and sd["features.0.0.weight"].ndim == 4:
+        in_channels = int(sd["features.0.0.weight"].shape[1])
+    elif "conv1.weight" in sd and sd["conv1.weight"].ndim == 4:
         in_channels = int(sd["conv1.weight"].shape[1])
+    elif extra_meta.get("in_channels") is not None:
+        in_channels = int(extra_meta["in_channels"])
 
     sibling_meta = _read_sibling_fl_results_meta(ckpt_path)
     inferred_ds: Optional[str] = None
@@ -390,6 +453,7 @@ def inspect_checkpoint(checkpoint_path: Union[str, Path]) -> CheckpointInspectio
         inferred_ds = CLASS_COUNT_TO_DATASET.get(num_classes)
 
     detected_img_size: Optional[int] = None
+    found_explicit_img_size = False
     if "fc1.weight" in sd and sd["fc1.weight"].ndim == 2:
         flat_dim = int(sd["fc1.weight"].shape[1])
         detected_img_size = FLATTENED_DIM_TO_IMG_SIZE.get(flat_dim)
@@ -403,11 +467,25 @@ def inspect_checkpoint(checkpoint_path: Union[str, Path]) -> CheckpointInspectio
             if cand_sz is not None:
                 try:
                     detected_img_size = parse_image_size(cand_sz)
+                    found_explicit_img_size = True
                     break
                 except ValueError:
                     pass
     if detected_img_size is None:
         detected_img_size = 28
+
+    img_size_fixed = found_explicit_img_size if is_mobilenet else True
+
+    multi_bn = is_multi_bn_checkpoint(raw)
+    bn_client_ids: List[str] = []
+    num_bn_clients = 0
+    default_routing_mode = DEFAULT_ROUTING_MODE
+    if multi_bn:
+        bn_client_ids = sort_client_ids(raw["client_bn_states"].keys())
+        num_bn_clients = len(bn_client_ids)
+        raw_mode = str(raw.get("default_routing_mode", DEFAULT_ROUTING_MODE)).lower().strip()
+        if raw_mode in ROUTING_MODES:
+            default_routing_mode = raw_mode
 
     return CheckpointInspection(
         path=str(ckpt_path),
@@ -419,7 +497,22 @@ def inspect_checkpoint(checkpoint_path: Union[str, Path]) -> CheckpointInspectio
         checkpoint_format=ckpt_format,
         extra_meta=extra_meta,
         img_size=detected_img_size,
+        is_multi_bn=multi_bn,
+        num_bn_clients=num_bn_clients,
+        bn_client_ids=bn_client_ids,
+        default_routing_mode=default_routing_mode,
+        img_size_fixed=img_size_fixed,
     )
+
+
+def inspect_checkpoint(checkpoint_path: Union[str, Path]) -> CheckpointInspection:
+    """Load checkpoint onto CPU and inspect architecture, class count, Multi-BN, and dataset hints."""
+    ckpt_path = Path(checkpoint_path).expanduser().resolve()
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {ckpt_path}")
+
+    raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    return _inspect_loaded_checkpoint(ckpt_path, raw)
 
 
 def _resolve_torch_device(device: str = "auto") -> torch.device:
@@ -458,41 +551,59 @@ class ModelInferenceEngine:
         dataset_name: Optional[str] = None,
         device: str = "auto",
         img_size: Optional[Union[int, str]] = None,
+        routing_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Inspect and load a checkpoint onto the selected device in eval mode."""
         ckpt_path = Path(checkpoint_path).expanduser().resolve()
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {ckpt_path}")
         raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
         sd, _, _ = extract_state_dict_and_meta(raw)
-        inspection = inspect_checkpoint(ckpt_path)
+        inspection = _inspect_loaded_checkpoint(ckpt_path, raw)
 
         resolved_size = inspection.img_size
         if img_size is not None and str(img_size).strip().lower() not in ("", "auto"):
             requested_size = parse_image_size(img_size)
-            if requested_size != inspection.img_size:
+            if inspection.img_size_fixed and requested_size != inspection.img_size:
                 raise ValueError(
                     f"Image size mismatch: checkpoint expects {inspection.img_size}x{inspection.img_size} input, "
                     f"but {requested_size}x{requested_size} was selected."
                 )
             resolved_size = requested_size
 
-        req_model = str(model_name or "auto").lower().strip()
+        req_model = str(model_name or "auto").lower().strip().replace("-", "_")
         resolved_model = inspection.model_name if req_model in ("", "auto") else req_model
-        if resolved_model == "baseline_bn" and inspection.include_fc_bn:
-            model = BaselineBN(
+        # Normalize any legacy mobilenet checkpoint alias to from-scratch mobilenet_v3_small
+        if resolved_model.startswith("mobilenet"):
+            resolved_model = "mobilenet_v3_small"
+
+        if resolved_model in _BASELINE_BN_ALIASES and inspection.include_fc_bn:
+            base_model: nn.Module = BaselineBN(
                 num_classes=inspection.num_classes,
                 in_channels=inspection.in_channels,
                 input_size=(resolved_size, resolved_size),
                 include_fc_bn=True,
             )
         else:
-            model = get_model(
+            base_model = get_model(
                 model_name=resolved_model,
                 num_classes=inspection.num_classes,
                 in_channels=inspection.in_channels,
                 input_size=(resolved_size, resolved_size),
             )
 
-        model.load_state_dict(sd, strict=True)
+        base_model.load_state_dict(sd, strict=True)
+
+        if is_multi_bn_checkpoint(raw):
+            use_mode = routing_mode if routing_mode is not None else inspection.default_routing_mode
+            model: nn.Module = MultiBNWrapper(
+                base_model=base_model,
+                client_bn_states=raw["client_bn_states"],
+                routing_mode=use_mode,
+            )
+        else:
+            model = base_model
+
         target_device = _resolve_torch_device(device)
         model.to(target_device)
         model.eval()
@@ -522,11 +633,29 @@ class ModelInferenceEngine:
             "in_channels": inspection.in_channels,
             "dataset_name": resolved_ds,
             "img_size": resolved_size,
+            "img_size_fixed": inspection.img_size_fixed,
             "device": str(target_device),
             "total_params": total_params,
             "checkpoint_format": inspection.checkpoint_format,
             "extra_meta": inspection.extra_meta,
+            "is_multi_bn": inspection.is_multi_bn,
+            "num_bn_clients": inspection.num_bn_clients,
+            "bn_client_ids": list(inspection.bn_client_ids),
+            "routing_mode": model.routing_mode if isinstance(model, MultiBNWrapper) else None,
         }
+
+    def set_multi_bn_routing(
+        self,
+        routing_mode: str,
+    ) -> Dict[str, Any]:
+        """Update routing mode on an active MultiBNWrapper model."""
+        with self._lock:
+            if not isinstance(self.model, MultiBNWrapper):
+                raise RuntimeError("Currently loaded model is not a MultiBNWrapper.")
+            self.model.set_routing(routing_mode=routing_mode)
+            return {
+                "routing_mode": self.model.routing_mode,
+            }
 
     @staticmethod
     def load_image_file(path: Union[str, Path]) -> Image.Image:
@@ -597,7 +726,7 @@ class ModelInferenceEngine:
         if img_size is None or str(img_size).strip().lower() in ("", "auto"):
             return self.img_size
         requested_size = parse_image_size(img_size)
-        if requested_size != self.img_size:
+        if self.inspection.img_size_fixed and requested_size != self.img_size:
             raise ValueError(
                 f"Image size mismatch: loaded model expects {self.img_size}x{self.img_size} input, "
                 f"but {requested_size}x{requested_size} was selected."
@@ -609,6 +738,7 @@ class ModelInferenceEngine:
         image_source: Union[str, Path, Image.Image],
         dataset_name: Optional[str] = None,
         img_size: Optional[Union[int, str]] = None,
+        routing_mode: Optional[str] = None,
     ) -> SinglePredictionResult:
         """Run single-image inference and return ranked probabilities across all classes."""
         ds = self._validate_dataset_class_match(dataset_name or self.dataset_name or "")
@@ -628,6 +758,7 @@ class ModelInferenceEngine:
 
         full_names, short_names = get_class_names(ds, self.inspection.num_classes)
 
+        routing_info: Optional[Dict[str, Any]] = None
         with self._lock:
             assert self.model is not None
             model = self.model
@@ -635,8 +766,14 @@ class ModelInferenceEngine:
             batch_dev = batch.to(device)
             t0 = time.perf_counter()
             with torch.no_grad():
-                logits = model(batch_dev)
-                probs = torch.softmax(logits, dim=1)
+                if isinstance(model, MultiBNWrapper):
+                    probs, logits, routing_info = model.predict_with_details(
+                        batch_dev,
+                        routing_mode=routing_mode,
+                    )
+                else:
+                    logits = model(batch_dev)
+                    probs = torch.softmax(logits, dim=1)
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -644,6 +781,16 @@ class ModelInferenceEngine:
         logits_vec = logits.squeeze(0).detach().cpu().tolist()
         probs_vec = probs.squeeze(0).detach().cpu().tolist()
         pred_idx = int(np.argmax(probs_vec))
+
+        if routing_info is not None and isinstance(routing_info.get("branch_details"), list):
+            for item in routing_info["branch_details"]:
+                p_idx = int(item["predicted_index"])
+                item["predicted_label"] = (
+                    full_names[p_idx] if p_idx < len(full_names) else f"Class {p_idx}"
+                )
+                item["predicted_short_label"] = (
+                    short_names[p_idx] if p_idx < len(short_names) else f"Class {p_idx}"
+                )
 
         ranked: List[Dict[str, Any]] = []
         for idx, (prob_val, logit_val) in enumerate(zip(probs_vec, logits_vec)):
@@ -671,6 +818,7 @@ class ModelInferenceEngine:
             image_source=source_desc,
             preview_image=pil_img,
             img_size=resolved_size,
+            routing_info=routing_info,
         )
 
     def get_dataset_sample(
@@ -714,6 +862,7 @@ class ModelInferenceEngine:
         cancel_event: Optional[threading.Event] = None,
         dataset_override: Optional[Any] = None,
         img_size: Optional[Union[int, str]] = None,
+        routing_mode: Optional[str] = None,
     ) -> DatasetEvaluationResult:
         """Evaluate loaded model across the entire validation (or test) split."""
         ds = self._validate_dataset_class_match(dataset_name)
@@ -752,12 +901,28 @@ class ModelInferenceEngine:
         all_preds: List[int] = []
         total_loss = 0.0
         processed = 0
+        eval_routing_info: Optional[Dict[str, Any]] = None
 
         t_start = time.perf_counter()
         with self._lock:
             model = self.model
             device = self.device
             model.eval()
+            is_multi_bn = isinstance(model, MultiBNWrapper)
+            client_usage_counts: Dict[str, int] = (
+                {cid: 0 for cid in model.client_ids} if is_multi_bn else {}
+            )
+            entropy_sum = 0.0
+            used_mode = (
+                str(routing_mode if routing_mode is not None else model.routing_mode).lower().strip()
+                if is_multi_bn
+                else None
+            )
+            if is_multi_bn and used_mode not in ROUTING_MODES:
+                raise ValueError(
+                    f"Unsupported routing_mode '{routing_mode}'. Expected one of {ROUTING_MODES}."
+                )
+
             with torch.no_grad():
                 for images, labels in loader:
                     if cancel_event is not None and cancel_event.is_set():
@@ -766,19 +931,46 @@ class ModelInferenceEngine:
                     images_dev = images.to(device)
                     labels_flat = labels.view(-1).long()
                     labels_dev = labels_flat.to(device)
-
-                    outputs = model(images_dev)
-                    loss = criterion(outputs, labels_dev)
                     bs = images_dev.size(0)
-                    total_loss += float(loss.item()) * bs
 
-                    preds = torch.argmax(outputs, dim=1).detach().cpu().numpy()
+                    if is_multi_bn:
+                        assert isinstance(model, MultiBNWrapper)
+                        probs, _, batch_routing = model.predict_with_details(
+                            images_dev,
+                            routing_mode=routing_mode,
+                        )
+                        loss = F.nll_loss(torch.log(probs.clamp_min(1e-12)), labels_dev)
+                        preds = torch.argmax(probs, dim=1).detach().cpu().numpy()
+                        entropy_sum += float(batch_routing.get("mean_entropy", 0.0)) * bs
+                        if "selected_client_indices" in batch_routing:
+                            for c_idx in batch_routing["selected_client_indices"].tolist():
+                                cid = model.client_ids[int(c_idx)]
+                                client_usage_counts[cid] = client_usage_counts.get(cid, 0) + 1
+                        elif "min_entropy_client_id" in batch_routing:
+                            cid = str(batch_routing["min_entropy_client_id"])
+                            client_usage_counts[cid] = client_usage_counts.get(cid, 0) + bs
+                    else:
+                        outputs = model(images_dev)
+                        loss = criterion(outputs, labels_dev)
+                        preds = torch.argmax(outputs, dim=1).detach().cpu().numpy()
+
+                    total_loss += float(loss.item()) * bs
                     all_preds.extend(preds.tolist())
                     all_labels.extend(labels_flat.cpu().numpy().tolist())
 
                     processed += bs
                     if progress_cb is not None:
                         progress_cb(min(processed, total_samples), total_samples)
+
+            if is_multi_bn:
+                assert isinstance(model, MultiBNWrapper)
+                eval_routing_info = {
+                    "routing_mode": used_mode,
+                    "num_branches": len(model.client_ids),
+                    "client_ids": list(model.client_ids),
+                    "mean_entropy": float(entropy_sum / total_samples) if total_samples > 0 else 0.0,
+                    "client_usage_counts": client_usage_counts,
+                }
 
         elapsed = max(1e-6, time.perf_counter() - t_start)
         labels_range = list(range(num_classes))
@@ -878,6 +1070,7 @@ class ModelInferenceEngine:
             elapsed_seconds=float(elapsed),
             samples_per_sec=float(total_samples / elapsed),
             img_size=resolved_size,
+            routing_info=eval_routing_info,
         )
 
 
@@ -895,6 +1088,11 @@ def export_evaluation_csv(result: DatasetEvaluationResult, filepath: Union[str, 
         writer.writerow(["Summary", "Model Architecture", result.model_name])
         writer.writerow(["Summary", "Checkpoint Path", result.model_path])
         writer.writerow(["Summary", "Device", result.device])
+        if result.routing_info:
+            writer.writerow(["Summary", "Multi-BN Routing Mode", result.routing_info.get("routing_mode", "")])
+            writer.writerow(["Summary", "Multi-BN Branches", result.routing_info.get("num_branches", 0)])
+            writer.writerow(["Summary", "Multi-BN Mean Entropy", f"{float(result.routing_info.get('mean_entropy', 0.0)):.6f}"])
+            writer.writerow(["Summary", "Multi-BN Client Usage", json.dumps(result.routing_info.get("client_usage_counts", {}))])
         writer.writerow(["Summary", "Total Samples", result.total_samples])
         writer.writerow(["Summary", "Correct Samples", result.correct_samples])
         writer.writerow(["Summary", "Overall Accuracy", f"{result.accuracy:.6f}"])

@@ -309,7 +309,7 @@ def run_centralized(
     model_name: str = "baseline_bn",
     seed: int = 42,
     optimizer_name: str = "adam",
-    momentum: float = 0.0,
+    momentum: float = 0.9,
     weight_decay: float = 1e-4,
     clip_grad_norm: float = None,
     augment: bool = True,
@@ -579,7 +579,7 @@ def parse_args():
     default_early_stop_metric = cen_cfg.get("early_stop_metric", yaml_cfg.get("centralized_early_stop_metric", yaml_cfg.get("early_stop_metric", "accuracy")))
     default_model = cen_cfg.get("model", yaml_cfg.get("model", "baseline_bn"))
     default_optimizer = cen_cfg.get("optimizer", yaml_cfg.get("optimizer", "adam"))
-    default_momentum = cen_cfg.get("momentum", yaml_cfg.get("momentum", 0.0))
+    default_momentum = cen_cfg.get("momentum", yaml_cfg.get("momentum", 0.9))
     default_weight_decay = cen_cfg.get("weight_decay", yaml_cfg.get("centralized_weight_decay", yaml_cfg.get("weight_decay", 1e-4)))
     default_clip_grad_norm = cen_cfg.get("clip_grad_norm", yaml_cfg.get("centralized_clip_grad_norm", yaml_cfg.get("clip_grad_norm", None)))
     default_seed = cen_cfg.get("seed", yaml_cfg.get("seed", 42))
@@ -600,7 +600,7 @@ def parse_args():
                         help=f"Dataset name (e.g. 'bloodmnist', 'pathmnist', 'organamnist') (default: {default_dataset}).")
     parser.add_argument("--img_size", "--image_size", dest="img_size", type=int, choices=list(SUPPORTED_IMAGE_SIZES), default=default_img_size,
                         help=f"MedMNIST image resolution (28, 64, 128, 224) (default: {default_img_size}).")
-    parser.add_argument("--model", type=str, default=default_model, choices=["baseline", "paper", "classic_cnn", "baseline_bn", "baselinecnn_bn", "classic_bn"],
+    parser.add_argument("--model", type=str, default=default_model, choices=["baseline", "paper", "classic_cnn", "baseline_bn", "baselinecnn_bn", "classic_bn", "mobilenet_v3_small", "mobilenetv3_small"],
                         help=f"Model architecture (default: {default_model}).")
     parser.add_argument("--optimizer", type=str, default=default_optimizer, choices=["adam", "sgd", "adamw"],
                         help=f"Optimizer type: 'adam', 'sgd', or 'adamw' (default: {default_optimizer}).")

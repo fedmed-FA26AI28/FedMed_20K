@@ -9,16 +9,16 @@
 #      ./test_centralized.sh [model] [dataset] [custom_base_name]
 #      e.g.: ./test_centralized.sh baseline_bn pathmnist
 #      e.g.: ./test_centralized.sh pathmnist baseline_bn
-#      e.g.: ./test_centralized.sh baseline
-#      e.g.: ./test_centralized.sh organamnist
-#      e.g.: ./test_centralized.sh "baseline_bn baseline" "pathmnist organamnist"
+#      e.g.: ./test_centralized.sh mobilenet_v3_small pathmnist
+#      e.g.: ./test_centralized.sh organamnist mobilenet_v3_small
+#      e.g.: ./test_centralized.sh "baseline_bn mobilenet_v3_small" "pathmnist organamnist"
 # 3. Or pass as named CLI flags:
 #      ./test_centralized.sh --model baseline --dataset bloodmnist
-#      ./test_centralized.sh -m baseline_bn -d pathmnist
+#      ./test_centralized.sh -m mobilenet_v3_small -d pathmnist --img_size 224
 #      ./test_centralized.sh --dataset organamnist --epochs 400
 # 4. Or pass via environment variables:
-#      MODEL=baseline DATASET=bloodmnist ./test_centralized.sh
-#      MODELS="baseline_bn baseline" DATASETS="pathmnist bloodmnist" ./test_centralized.sh
+#      MODEL=mobilenet_v3_small DATASET=bloodmnist IMG_SIZE=64 ./test_centralized.sh
+#      MODELS="baseline_bn mobilenet_v3_small" DATASETS="pathmnist bloodmnist" ./test_centralized.sh
 #      EPOCHS=400 BATCH_SIZE=256 OPTIMIZER=sgd ./test_centralized.sh
 # ==============================================================================
 
@@ -43,7 +43,7 @@ is_dataset_like() {
 is_model_like() {
     local val
     val="$(echo "$1" | tr '[:upper:]' '[:lower:]')"
-    [[ "$val" =~ baseline|paper|classic ]]
+    [[ "$val" =~ baseline|paper|classic|mobilenet ]]
 }
 
 # Parse named CLI flags and collect positional arguments
@@ -59,8 +59,20 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --img_size|--image_size|--img-size)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: $1 requires a value (28, 64, 128, or 224)." >&2
+                exit 1
+            fi
             IMG_SIZE="$2"
             shift 2
+            ;;
+        --img_size=*|--image_size=*|--img-size=*)
+            IMG_SIZE="${1#*=}"
+            if [[ -z "$IMG_SIZE" ]]; then
+                echo "Error: ${1%%=*} requires a value (28, 64, 128, or 224)." >&2
+                exit 1
+            fi
+            shift
             ;;
         -n|--name|--base_name|--base-name)
             CUSTOM_BASE_NAME="$2"
@@ -93,7 +105,7 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: ./test_centralized.sh [options] [model] [dataset] [custom_base_name]"
             echo ""
             echo "Options:"
-            echo "  -m, --model <name>       Model architecture (baseline_bn, baseline)"
+            echo "  -m, --model <name>       Model architecture (baseline_bn, baseline, mobilenet_v3_small)"
             echo "  -d, --dataset <name>     Dataset name (pathmnist, bloodmnist, organamnist)"
             echo "      --img_size <int>     Image resolution: 28, 64, 128, 224 (default: 28)"
             echo "  -e, --epochs <int>       Number of training epochs (default: 400)"
@@ -106,17 +118,17 @@ while [[ $# -gt 0 ]]; do
             echo ""
             echo "Positional Usage Examples:"
             echo "  ./test_centralized.sh baseline_bn pathmnist"
-            echo "  ./test_centralized.sh pathmnist baseline_bn"
-            echo "  ./test_centralized.sh baseline"
+            echo "  ./test_centralized.sh pathmnist mobilenet_v3_small"
+            echo "  ./test_centralized.sh mobilenet_v3_small"
             echo "  ./test_centralized.sh organamnist"
-            echo "  ./test_centralized.sh \"baseline_bn baseline\" \"pathmnist bloodmnist\""
+            echo "  ./test_centralized.sh \"baseline_bn mobilenet_v3_small\" \"pathmnist bloodmnist\""
             echo ""
             echo "Named Flags Examples:"
             echo "  ./test_centralized.sh --model baseline --dataset bloodmnist"
-            echo "  ./test_centralized.sh -m baseline_bn -d organamnist -e 400"
+            echo "  ./test_centralized.sh -m mobilenet_v3_small -d pathmnist --img_size 224 -e 400"
             echo ""
             echo "Environment Variable Examples:"
-            echo "  MODEL=baseline DATASET=organamnist ./test_centralized.sh"
+            echo "  MODEL=mobilenet_v3_small DATASET=organamnist IMG_SIZE=64 ./test_centralized.sh"
             echo "  EPOCHS=400 BATCH_SIZE=256 ./test_centralized.sh"
             echo "=================================================================="
             exit 0
@@ -333,7 +345,7 @@ echo ""
 echo "=================================================================="
 echo "  All $TOTAL_ALL_RUNS Sequential Centralized Experiments Successfully Completed!"
 echo "  Models    : ${MODELS[*]}"
-echo "  Datasets  : ${DATASETS[*]}"
+echo "  Datasets  : ${DATASETS[*]} (${IMG_SIZE}x${IMG_SIZE})"
 echo "  Runs Each : $RUNS_PER_CONFIG"
 echo "  Epochs    : $EPOCHS | Batch Size: $BATCH_SIZE | Optimizer: $OPTIMIZER"
 echo "=================================================================="
@@ -343,7 +355,7 @@ echo "=================================================================="
 echo "  Pushing centralized experiment results to GitHub..."
 echo "=================================================================="
 git add results/centralized/ 2>/dev/null || true
-git commit -m "feat(benchmarks): centralized results for ${DATASETS[*]} (${MODELS[*]}, ${TOTAL_ALL_RUNS} runs, epochs=${EPOCHS}, bs=${BATCH_SIZE}, opt=${OPTIMIZER})" || echo "No new changes to commit."
+git commit -m "feat(benchmarks): centralized results for ${DATASETS[*]} (${IMG_SIZE}x${IMG_SIZE}, ${MODELS[*]}, ${TOTAL_ALL_RUNS} runs, epochs=${EPOCHS}, bs=${BATCH_SIZE}, opt=${OPTIMIZER})" || echo "No new changes to commit."
 CURRENT_BRANCH=$(git branch --show-current 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
 git pull --rebase origin "$CURRENT_BRANCH" 2>/dev/null || echo "[Warning] Git pull --rebase failed. Please check for conflicts."
 git push origin "$CURRENT_BRANCH" 2>/dev/null || echo "[Warning] Git push failed. Please push manually from the VM."

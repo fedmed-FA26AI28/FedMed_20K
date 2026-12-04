@@ -24,17 +24,10 @@ class MetricStreamParser:
             r'|\bHistory\s*\('
             r'|\b(?:losses_distributed|losses_centralized|metrics_distributed|metrics_centralized|app_fit)\b'
             r'|(?:^|\s)round\s+\d+\s*:\s*[-+]?\d+(?:\.\d+)?(?:\s*$|\s*[,)])'
+            r'|^\s*(?:BMCTA|BTA)\s*(?:P\s*/\s*R\s*/\s*F1\s*)?:'
             r'|\b(?:Best\s+Metric|BMCTA\s+Loss|Best\s+Eval\s+Loss|Final\s+Eval\s+Loss|Final\s+Accuracy|Final\s+Loss|Final\s+Summary|Evaluation\s+Summary|Training\s+Summary|Run\s+finished)\b'
             r'|\[SERVER\s+(?:LAUNCH|TERMINATED)\]',
             re.IGNORECASE,
-        )
-        self.re_server_metrics = re.compile(
-            r'(?:Global\s+Test\s+Loss|Global\s+Loss|test_loss|(?<!BMCTA\s)(?<!Eval\s)(?<!Final\s)(?<!Best\s)\bLoss)\s*[:=]\s*([\d\.]+)'
-            r'|(?:\b(?:BTA|Best))\s*[:=]\s*([\d\.]+)\s*%?'
-            r'|(?:\bBMCTA)\s*[:=]\s*([\d\.]+)\s*%?'
-            r'|(?:Global\s+Test\s+Acc(?:uracy)?|\bCombined|\bAccuracy|\bTA)\s*[:=]\s*([\d\.]+)\s*%?'
-            r'|(?:\bMCTA)\s*[:=]\s*([\d\.]+)\s*%?',
-            re.IGNORECASE
         )
 
         # Regex patterns for Client

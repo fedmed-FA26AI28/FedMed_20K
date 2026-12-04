@@ -40,7 +40,7 @@ import torch.optim as optim
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 import flwr as fl
-from flwr.common import NDArrays, Scalar
+from flwr.common import NDArrays
 
 from models import (
     get_model,
@@ -118,9 +118,9 @@ class ExpSAM(torch.optim.Optimizer):
     @torch.no_grad()
     def second_step(self, zero_grad: bool = False):
         for p in self.target_params:
-            if p.grad is None or "old_p" not in self.state[p]:
-                continue
-            p.data.copy_(self.state[p]["old_p"])
+            old_p = self.state[p].pop("old_p", None)
+            if old_p is not None:
+                p.data.copy_(old_p)
 
         self.base_optimizer.step()
 
@@ -129,17 +129,10 @@ class ExpSAM(torch.optim.Optimizer):
             self.base_optimizer.zero_grad()
 
     def _grad_norm(self):
-        adaptive = self.defaults.get("adaptive", False)
         grads = []
-        for idx, p in enumerate(self.target_params):
+        for p in self.target_params:
             if p.grad is not None:
-                if adaptive and self.ref_params is not None and idx < len(self.ref_params):
-                    diff = torch.abs(p - self.ref_params[idx])
-                    diff_norm = torch.norm(diff, p=2) + 1e-12
-                    lambda_vec = diff / diff_norm
-                    grads.append((lambda_vec * p.grad).norm(p=2))
-                else:
-                    grads.append(p.grad.norm(p=2))
+                grads.append(p.grad.norm(p=2))
         if not grads:
             return torch.tensor(0.0)
         shared_device = self.target_params[0].device
@@ -168,6 +161,40 @@ def _extract_class_counts(loader, num_classes: int) -> dict[str, int]:
     return {str(c): int(counts[c]) for c in range(num_classes)}
 
 
+def _pause_batchnorm_training(model: nn.Module) -> List[nn.Module]:
+    """Switch active BatchNorm modules to eval mode for singleton batches; return modules to restore."""
+    paused: List[nn.Module] = []
+    for m in model.modules():
+        if isinstance(m, nn.modules.batchnorm._BatchNorm) and m.training:
+            m.eval()
+            paused.append(m)
+    return paused
+
+
+def _disable_bn_running_stats(model: nn.Module):
+    """Temporarily freeze BatchNorm running stats while keeping training-mode batch normalization."""
+    saved = []
+    for m in model.modules():
+        if isinstance(m, nn.modules.batchnorm._BatchNorm) and m.track_running_stats:
+            tracked = (
+                m.num_batches_tracked.detach().clone()
+                if m.num_batches_tracked is not None
+                else None
+            )
+            saved.append((m, m.momentum, tracked))
+            m.momentum = 0.0
+    return saved
+
+
+def _restore_bn_running_stats(saved) -> None:
+    """Restore BatchNorm momentum and num_batches_tracked saved by `_disable_bn_running_stats`."""
+    with torch.no_grad():
+        for m, prev_momentum, prev_tracked in saved:
+            m.momentum = prev_momentum
+            if prev_tracked is not None and m.num_batches_tracked is not None:
+                m.num_batches_tracked.copy_(prev_tracked)
+
+
 # ──────────────────────────────────────────────────────────────
 # Local training function (FL-aware version with proximal term)
 # ──────────────────────────────────────────────────────────────
@@ -184,7 +211,7 @@ def _local_train(
     scaffold_drift: list = None,
     is_scaffold: bool = False,
     min_lr: float = 1e-6,
-    early_stop_patience: int = 5,
+    early_stop_patience: int = 0,
     is_fedsld: bool = False,
     fedsld_prior: "torch.Tensor | None" = None,
     fedsld_epsilon: float = 1e-6,
@@ -257,10 +284,15 @@ def _local_train(
 
     # FedSOL optimizer wrapper (SAM-based adversarial proximal perturbation)
     sam_optimizer = None
+    is_head_only = False
+    non_head_trainable = []
     if is_fedsol and fedsol_ref_model is not None:
         if str(fedsol_target).lower() == "head" and head_params:
+            is_head_only = True
             target_p = head_params
             ref_p = ref_head_params if ref_head_params else [p for p in fedsol_ref_model.parameters()]
+            target_ids = {id(p) for p in target_p}
+            non_head_trainable = [p for p in trainable_params if id(p) not in target_ids]
         else:
             target_p = trainable_params
             ref_p = [p for p in fedsol_ref_model.parameters()]
@@ -273,6 +305,12 @@ def _local_train(
             ref_params=ref_p,
         )
 
+    try:
+        num_batches = len(train_loader)
+    except TypeError:
+        num_batches = 0
+    loader_bs = getattr(train_loader, "batch_size", None)
+
     for epoch in range(epochs):
         model.train()
         epoch_start = time.time()
@@ -281,33 +319,69 @@ def _local_train(
         total = 0
 
         for images, labels in train_loader:
+            if images.size(0) == 1 and num_batches > 1 and (loader_bs is None or loader_bs > 1):
+                continue
             images = images.to(device)
             labels = labels.view(-1).long().to(device)
+            is_singleton_batch = images.size(0) == 1
 
             # ── Special Branch: FedSOL Two-Pass Adversarial Proximal Update ──
             if is_fedsol and fedsol_ref_model is not None and sam_optimizer is not None:
                 # Pass 1: Measure discrepancy to global reference model and perturb
                 optimizer.zero_grad()
-                local_logits = model(images)
-                with torch.no_grad():
-                    ref_logits = fedsol_ref_model(images)
-
                 if fedsol_loss_type == "kl":
-                    T = max(fedsol_temperature, 1e-4)
-                    pred_probs = F.log_softmax(local_logits / T, dim=1)
-                    target_probs = F.softmax(ref_logits / T, dim=1)
-                    prox_loss = F.kl_div(pred_probs, target_probs, reduction="batchmean") * (T * T)
-                else:  # 'l2' parameter distance
-                    prox_loss = 0.0
-                    for lp, rp in zip(model.parameters(), fedsol_ref_model.parameters()):
-                        prox_loss = prox_loss + 0.5 * ((lp - rp) ** 2).sum()
+                    if is_head_only and non_head_trainable:
+                        for p in non_head_trainable:
+                            p.requires_grad = False
+                    bn_paused = _pause_batchnorm_training(model) if is_singleton_batch else []
+                    try:
+                        local_logits = model(images)
+                        with torch.no_grad():
+                            ref_logits = fedsol_ref_model(images)
 
-                prox_loss.backward()
-                sam_optimizer.first_step(zero_grad=True)
+                        T = max(fedsol_temperature, 1e-4)
+                        pred_probs = F.log_softmax(local_logits / T, dim=1)
+                        target_probs = F.softmax(ref_logits / T, dim=1)
+                        prox_loss = F.kl_div(pred_probs, target_probs, reduction="batchmean") * (T * T)
+                        prox_loss.backward()
+                        sam_optimizer.first_step(zero_grad=True)
+                    finally:
+                        for bn_m in bn_paused:
+                            bn_m.train()
+                        if is_head_only and non_head_trainable:
+                            for p in non_head_trainable:
+                                p.requires_grad = True
+                else:  # 'l2' parameter distance (no forward pass needed in Pass 1)
+                    l2_pairs = (
+                        zip(target_p, ref_p)
+                        if (is_head_only and len(target_p) == len(ref_p))
+                        else zip(trainable_params, fedsol_ref_model.parameters())
+                    )
+                    prox_terms = [
+                        0.5 * ((lp - rp) ** 2).sum()
+                        for lp, rp in l2_pairs
+                        if lp.requires_grad
+                    ]
+                    if prox_terms:
+                        prox_loss = torch.stack(prox_terms).sum()
+                        if prox_loss.requires_grad:
+                            prox_loss.backward()
+                    sam_optimizer.first_step(zero_grad=True)
 
                 # Pass 2: Evaluate local task loss on perturbed weights & update
+                # For KL, Pass 1 already updated BN running stats so freeze them here;
+                # for L2, Pass 1 skipped forward so BN running stats update once here.
                 optimizer.zero_grad()
-                perturbed_logits = model(images)
+                bn_paused = _pause_batchnorm_training(model) if is_singleton_batch else []
+                freeze_bn_pass2 = (fedsol_loss_type == "kl") and not is_singleton_batch
+                bn_stats_saved = _disable_bn_running_stats(model) if freeze_bn_pass2 else []
+                try:
+                    perturbed_logits = model(images)
+                finally:
+                    for bn_m in bn_paused:
+                        bn_m.train()
+                    if bn_stats_saved:
+                        _restore_bn_running_stats(bn_stats_saved)
                 loss = criterion(perturbed_logits, labels)
                 loss.backward()
 
@@ -324,7 +398,12 @@ def _local_train(
                 continue
 
             optimizer.zero_grad()
-            outputs = model(images)
+            bn_paused = _pause_batchnorm_training(model) if is_singleton_batch else []
+            try:
+                outputs = model(images)
+            finally:
+                for bn_m in bn_paused:
+                    bn_m.train()
 
             # Strategy-specific loss formulation
             if is_fedsld and fedsld_prior is not None:
@@ -379,8 +458,8 @@ def _local_train(
             total += labels.size(0)
             correct += (predicted == labels).sum().item()
 
-        epoch_loss = running_loss / total
-        epoch_acc = correct / total
+        epoch_loss = running_loss / total if total > 0 else 0.0
+        epoch_acc = correct / total if total > 0 else 0.0
         epoch_time = time.time() - epoch_start
         current_lr = optimizer.param_groups[0]["lr"]
 
@@ -404,18 +483,19 @@ def _local_train(
         if new_lr < old_lr:
             print(f"    -> [Client LR Reducer] Loss plateaued: LR reduced {old_lr:.6f} -> {new_lr:.6f}")
 
-        # Early stopping on train loss
-        if epoch_loss < best_loss:
-            best_loss = epoch_loss
-            patience_counter = 0
-        else:
-            patience_counter += 1
-            if patience_counter >= early_stop_patience:
-                print(
-                    f"    -> Early stopping at epoch {epoch+1} "
-                    f"(no improvement for {early_stop_patience} epochs)"
-                )
-                break
+        # Early stopping on train loss (disabled when early_stop_patience <= 0)
+        if early_stop_patience and early_stop_patience > 0:
+            if epoch_loss < best_loss:
+                best_loss = epoch_loss
+                patience_counter = 0
+            else:
+                patience_counter += 1
+                if patience_counter >= early_stop_patience:
+                    print(
+                        f"    -> Early stopping at epoch {epoch+1} "
+                        f"(no improvement for {early_stop_patience} epochs)"
+                    )
+                    break
 
     metrics_out = {
         "train_loss": epoch_loss,
@@ -548,8 +628,8 @@ class FedMedAIClient(fl.client.NumPyClient):
         test_loader,
         num_classes: int = 8,
         local_epochs: int = 5,
-        learning_rate: float = 0.001,
-        lr_mode: str = "client_loss",
+        learning_rate: float = 0.01,
+        lr_mode: str = "fixed",
         lr_patience: int = 2,
         lr_factor: float = 0.5,
         lr_min: float = 1e-6,
@@ -560,9 +640,9 @@ class FedMedAIClient(fl.client.NumPyClient):
         partition_path: Optional[str] = None,
         client_dir: Optional[Union[str, Path]] = None,
         model_name: str = "baseline_bn",
-        optimizer_name: str = "adam",
-        momentum: float = 0.0,
-        weight_decay: float = 0.0,
+        optimizer_name: str = "sgd",
+        momentum: float = 0.9,
+        weight_decay: float = 1e-4,
         name: Optional[str] = None,
         fedsol_rho: float = 2.0,
         fedsol_target: str = "head",
@@ -583,10 +663,10 @@ class FedMedAIClient(fl.client.NumPyClient):
         self.test_loader = test_loader
         self.local_epochs = local_epochs
         self.learning_rate = learning_rate
-        self.optimizer_name = str(optimizer_name).lower().strip() if optimizer_name else "adam"
+        self.optimizer_name = str(optimizer_name).lower().strip() if optimizer_name else "sgd"
         self.momentum = float(momentum)
         self.weight_decay = float(weight_decay)
-        self.lr_mode = str(lr_mode).lower().strip() if lr_mode else "client_loss"
+        self.lr_mode = str(lr_mode).lower().strip() if lr_mode else "fixed"
         self.lr_patience = lr_patience
         self.lr_factor = lr_factor
         self.lr_min = lr_min
@@ -671,6 +751,50 @@ class FedMedAIClient(fl.client.NumPyClient):
             f"img_size={self.img_size}x{self.img_size} | "
             f"Optimizer: {self.optimizer_name.upper()} | LR Mode: {self.lr_mode} (Initial LR: {self.learning_rate})"
         )
+
+    def _sync_optimizer_from_config(self, config: Optional[dict]) -> None:
+        """Synchronize local optimizer type, momentum, and weight_decay with server config."""
+        if not config:
+            return
+        srv_opt = (
+            str(config["optimizer"]).lower().strip()
+            if "optimizer" in config and config["optimizer"] is not None
+            else self.optimizer_name
+        )
+        srv_mom = (
+            float(config["momentum"])
+            if "momentum" in config and config["momentum"] is not None
+            else self.momentum
+        )
+        srv_wd = (
+            float(config["weight_decay"])
+            if "weight_decay" in config and config["weight_decay"] is not None
+            else self.weight_decay
+        )
+
+        if srv_opt != self.optimizer_name:
+            self.optimizer_name = srv_opt
+            self.momentum = srv_mom
+            self.weight_decay = srv_wd
+            self.optimizer = _build_optimizer(
+                self.optimizer_name,
+                self.model.parameters(),
+                self.learning_rate,
+                self.momentum,
+                self.weight_decay,
+            )
+            print(
+                f"[Client {self.client_id}] Switched local optimizer to {self.optimizer_name.upper()} "
+                f"(momentum={self.momentum}, weight_decay={self.weight_decay}) based on server config"
+            )
+            return
+
+        self.momentum = srv_mom
+        self.weight_decay = srv_wd
+        for pg in self.optimizer.param_groups:
+            pg["weight_decay"] = self.weight_decay
+            if self.optimizer_name == "sgd" and "momentum" in pg:
+                pg["momentum"] = self.momentum
 
     def _upsert_round_history(self, entry: Dict[str, Any]) -> None:
         """Insert or replace a round_history record keyed by server_round, sorted ascending."""
@@ -870,6 +994,8 @@ class FedMedAIClient(fl.client.NumPyClient):
                 ckpt_cid = int(ckpt.get("client_id", -1))
                 ckpt_model = str(ckpt.get("model_name", ""))
                 ckpt_classes = int(ckpt.get("num_classes", -1))
+                ckpt_img_size = ckpt.get("img_size")
+                ckpt_dataset = ckpt.get("dataset")
                 ckpt_strategy = _canonical_strategy_name(ckpt.get("strategy"))
                 ckpt_part = str(ckpt.get("partition_path", "") or "")
                 ckpt_round = int(ckpt.get("last_server_round", 0))
@@ -881,6 +1007,19 @@ class FedMedAIClient(fl.client.NumPyClient):
                     print(
                         f"[Client {self.client_id}] Resume skipped: model mismatch "
                         f"({ckpt_model}/{ckpt_classes} != {self.model_name}/{self.num_classes})."
+                    )
+                    return False
+                if ckpt_img_size is not None and int(ckpt_img_size) != int(self.img_size):
+                    print(
+                        f"[Client {self.client_id}] Warning: Resume skipped due to img_size mismatch "
+                        f"({int(ckpt_img_size)} != {int(self.img_size)}). Starting fresh."
+                    )
+                    return False
+                ckpt_ds_norm = str(ckpt_dataset).lower().strip() if ckpt_dataset else None
+                if ckpt_ds_norm and self.dataset_name and ckpt_ds_norm != self.dataset_name:
+                    print(
+                        f"[Client {self.client_id}] Warning: Resume skipped due to dataset mismatch "
+                        f"({ckpt_ds_norm} != {self.dataset_name}). Starting fresh."
                     )
                     return False
                 if ckpt_strategy and canon_incoming and ckpt_strategy != canon_incoming:
@@ -931,19 +1070,7 @@ class FedMedAIClient(fl.client.NumPyClient):
                 if ckpt.get("lr_initialized") is not None:
                     self._lr_initialized = bool(ckpt["lr_initialized"])
 
-                if config and "optimizer" in config:
-                    srv_opt = str(config["optimizer"]).lower().strip()
-                    if srv_opt != self.optimizer_name:
-                        self.optimizer_name = srv_opt
-                        if "momentum" in config:
-                            self.momentum = float(config["momentum"])
-                        self.optimizer = _build_optimizer(
-                            self.optimizer_name,
-                            self.model.parameters(),
-                            self.learning_rate,
-                            self.momentum,
-                            self.weight_decay,
-                        )
+                self._sync_optimizer_from_config(config)
 
                 ckpt_opt_name = str(ckpt.get("optimizer_name", "")).lower().strip()
                 ckpt_opt_sd = ckpt.get("optimizer_state_dict")
@@ -952,6 +1079,7 @@ class FedMedAIClient(fl.client.NumPyClient):
                         self.optimizer.load_state_dict(ckpt_opt_sd)
                         _move_optimizer_state_to_device(self.optimizer, self.device)
                         self.learning_rate = float(self.optimizer.param_groups[0]["lr"])
+                        self._sync_optimizer_from_config(config)
                     except Exception as opt_exc:
                         print(f"[Client {self.client_id}] Warning: Could not restore optimizer state: {opt_exc}")
 
@@ -1149,20 +1277,7 @@ class FedMedAIClient(fl.client.NumPyClient):
         proximal_mu = float(config.get("proximal_mu", 0.0))
         lr_mode = str(config.get("lr_mode", self.lr_mode)).lower().strip()
 
-        if "optimizer" in config:
-            srv_opt = str(config["optimizer"]).lower().strip()
-            if srv_opt != self.optimizer_name:
-                self.optimizer_name = srv_opt
-                if "momentum" in config:
-                    self.momentum = float(config["momentum"])
-                self.optimizer = _build_optimizer(
-                    self.optimizer_name,
-                    self.model.parameters(),
-                    self.learning_rate,
-                    self.momentum,
-                    self.weight_decay,
-                )
-                print(f"[Client {self.client_id}] Switched local optimizer to {self.optimizer_name.upper()} based on server config")
+        self._sync_optimizer_from_config(config)
 
         active_scheduler = None
 
@@ -1451,6 +1566,8 @@ class FedMedAIClient(fl.client.NumPyClient):
         if is_fedsld:
             return_metrics["fedsld_active"] = True
             return_metrics["fedsld_epsilon"] = fedsld_epsilon
+        if _canonical_strategy_name(strategy) == "fedswitch":
+            return_metrics["class_counts_json"] = json.dumps(self._class_counts_dict)
 
         if is_final_round:
             # Transmit accumulated multi-round metrics and class distribution once at training completion
@@ -1702,7 +1819,8 @@ class FedMedAIClient(fl.client.NumPyClient):
         fedbn_eval_strats = (
             "fedbn", "proposed", "fedbns", "fedbn_scaffold", "bn_scaffold", "scaffold_fedbn",
         )
-        if strategy in fedbn_eval_strats:
+        is_fedbn_eval = strategy in fedbn_eval_strats
+        if is_fedbn_eval:
             set_parameters_fedbn(self.model, parameters)
         else:
             set_parameters(self.model, parameters)
@@ -1713,6 +1831,8 @@ class FedMedAIClient(fl.client.NumPyClient):
         total_loss = 0.0
         correct = 0
         total = 0
+        all_labels = [] if is_fedbn_eval else None
+        all_predictions = [] if is_fedbn_eval else None
 
         with torch.no_grad():
             for images, labels in self.test_loader:
@@ -1724,6 +1844,9 @@ class FedMedAIClient(fl.client.NumPyClient):
                 _, predicted = torch.max(outputs.data, 1)
                 total += labels.size(0)
                 correct += (predicted == labels).sum().item()
+                if is_fedbn_eval:
+                    all_labels.append(labels.detach().cpu().numpy())
+                    all_predictions.append(predicted.detach().cpu().numpy())
 
         if total == 0:
             # A Dirichlet split can give a training client no local test images.
@@ -1771,7 +1894,7 @@ class FedMedAIClient(fl.client.NumPyClient):
             f"loss={avg_loss:.4f} acc={accuracy:.4f}{ping_str}"
         )
 
-        return float(avg_loss), total, {
+        eval_metrics = {
             "accuracy": float(accuracy),
             "client_id": int(self.client_id),
             "server_round": int(resolved_round),
@@ -1780,6 +1903,21 @@ class FedMedAIClient(fl.client.NumPyClient):
             "num_samples": int(len(self.train_loader.dataset)),
             "class_counts_json": json.dumps(self._class_counts_dict),
         }
+        if is_fedbn_eval and all_labels:
+            labels_np = np.concatenate(all_labels).astype(np.int64, copy=False)
+            preds_np = np.concatenate(all_predictions).astype(np.int64, copy=False)
+            num_cls = int(self.num_classes)
+            cm = np.zeros((num_cls, num_cls), dtype=np.int64)
+            valid_mask = (
+                (labels_np >= 0) & (labels_np < num_cls)
+                & (preds_np >= 0) & (preds_np < num_cls)
+            )
+            if np.any(valid_mask):
+                np.add.at(cm, (labels_np[valid_mask], preds_np[valid_mask]), 1)
+            eval_metrics["confusion_matrix_json"] = json.dumps(cm.tolist())
+            eval_metrics["num_classes"] = num_cls
+
+        return float(avg_loss), total, eval_metrics
 
 
 # ──────────────────────────────────────────────────────────────
@@ -1861,7 +1999,7 @@ def main():
         "--local_epochs", type=int, default=yaml_cfg.get("local_epochs", 5), help=f"Local training epochs per round (default: {yaml_cfg.get('local_epochs', 5)})"
     )
     parser.add_argument(
-        "--learning_rate", type=float, default=yaml_cfg.get("learning_rate", 0.001), help=f"Initial base learning rate (default: {yaml_cfg.get('learning_rate', 0.001)})"
+        "--learning_rate", type=float, default=yaml_cfg.get("learning_rate", 0.01), help=f"Initial base learning rate (default: {yaml_cfg.get('learning_rate', 0.01)})"
     )
     parser.add_argument(
         "--lr_patience",
@@ -1890,9 +2028,9 @@ def main():
     parser.add_argument(
         "--lr_mode",
         type=str,
-        default=yaml_cfg.get("lr_mode", "client_loss"),
+        default=yaml_cfg.get("lr_mode", "fixed"),
         choices=["client_loss", "server_decay", "fixed"],
-        help=f"LR schedule mode: 'client_loss' (each client reduces LR on local loss plateau), 'server_decay' (step decay on rounds), 'fixed' (constant LR) (default: {yaml_cfg.get('lr_mode', 'client_loss')})",
+        help=f"LR schedule mode: 'client_loss' (each client reduces LR on local loss plateau), 'server_decay' (step decay on rounds), 'fixed' (constant LR) (default: {yaml_cfg.get('lr_mode', 'fixed')})",
     )
     parser.add_argument(
         "--batch_size", type=int, default=yaml_cfg.get("batch_size", None), help="Override batch size from config (default: from config or jetson.yaml)"
@@ -1959,15 +2097,19 @@ def main():
         "--model",
         type=str,
         default=yaml_cfg.get("model", "baseline_bn"),
-        choices=["baseline", "paper", "classic_cnn", "baseline_bn", "baselinecnn_bn", "classic_bn"],
+        choices=[
+            "baseline", "paper", "classic_cnn",
+            "baseline_bn", "baselinecnn_bn", "classic_bn",
+            "mobilenet_v3_small", "mobilenetv3_small",
+        ],
         help=f"Model architecture (default: {yaml_cfg.get('model', 'baseline_bn')})",
     )
     parser.add_argument(
         "--optimizer",
         type=str,
-        default=yaml_cfg.get("optimizer", "adam"),
+        default=yaml_cfg.get("optimizer", "sgd"),
         choices=["adam", "sgd", "adamw"],
-        help=f"Client local optimizer ('adam', 'sgd', or 'adamw') (default: {yaml_cfg.get('optimizer', 'adam')})",
+        help=f"Client local optimizer ('sgd', 'adam', or 'adamw') (default: {yaml_cfg.get('optimizer', 'sgd')})",
     )
     parser.add_argument(
         "--fedsol_rho",
@@ -2010,14 +2152,14 @@ def main():
     parser.add_argument(
         "--momentum",
         type=float,
-        default=yaml_cfg.get("momentum", 0.0),
-        help=f"Momentum factor for SGD optimizer (default: {yaml_cfg.get('momentum', 0.0)})",
+        default=yaml_cfg.get("momentum", 0.9),
+        help=f"Momentum factor for SGD optimizer (default: {yaml_cfg.get('momentum', 0.9)})",
     )
     parser.add_argument(
         "--weight_decay",
         type=float,
-        default=yaml_cfg.get("weight_decay", 0.0),
-        help=f"Weight decay penalty (default: {yaml_cfg.get('weight_decay', 0.0)})",
+        default=yaml_cfg.get("weight_decay", 1e-4),
+        help=f"Weight decay penalty (default: {yaml_cfg.get('weight_decay', 1e-4)})",
     )
     parser.add_argument(
         "--seed",
@@ -2093,6 +2235,7 @@ def main():
                 num_clients=args.num_clients,
                 seed=args.seed,
                 local_test=args.local_test,
+                img_size=args.img_size,
             )
             print(f"[Client {args.client_id}] Auto-generation completed successfully.")
         except Exception as e:

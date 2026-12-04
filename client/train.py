@@ -12,6 +12,16 @@ import torch.nn as nn
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 
+def _pause_batchnorm_training(model: nn.Module):
+    """Switch active BatchNorm modules to eval mode for singleton batches; return modules to restore."""
+    paused = []
+    for m in model.modules():
+        if isinstance(m, nn.modules.batchnorm._BatchNorm) and m.training:
+            m.eval()
+            paused.append(m)
+    return paused
+
+
 def _evaluate_split(model, loader, criterion, device):
     """Evaluate model loss and accuracy on a DataLoader split."""
     model.eval()
@@ -91,17 +101,30 @@ def train(
         history["test_accuracy"] = []
 
     total = 0
+    try:
+        num_batches = len(train_loader)
+    except TypeError:
+        num_batches = 0
+    loader_bs = getattr(train_loader, "batch_size", None)
+
     for epoch in range(epochs):
         model.train()
         running_loss = 0.0
         correct = 0
         total = 0
         for images, labels in train_loader:
+            if images.size(0) == 1 and num_batches > 1 and (loader_bs is None or loader_bs > 1):
+                continue
             images = images.to(device)
             labels = labels.view(-1).long().to(device)
 
             optimizer.zero_grad()
-            outputs = model(images)
+            bn_paused = _pause_batchnorm_training(model) if images.size(0) == 1 else []
+            try:
+                outputs = model(images)
+            finally:
+                for bn_m in bn_paused:
+                    bn_m.train()
             loss = criterion(outputs, labels)
             loss.backward()
             if clip_grad_norm is not None and float(clip_grad_norm) > 0.0:

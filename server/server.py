@@ -23,8 +23,6 @@ import os
 import sys
 import time
 import timeit
-import signal
-import threading
 import datetime
 from logging import INFO, WARNING
 from typing import Dict, List, Optional, Tuple, Any
@@ -49,7 +47,6 @@ from flwr.common import (
     ndarrays_to_parameters,
     parameters_to_ndarrays,
     Scalar,
-    Parameters,
 )
 from flwr.common.logger import log
 from flwr.server.server import evaluate_clients
@@ -57,7 +54,7 @@ from flwr.server.server import evaluate_clients
 from models import get_model, set_seed, get_parameters, set_parameters
 from algorithms import get_strategy
 from datasets.medmnist_code import SUPPORTED_DATASETS, SUPPORTED_IMAGE_SIZES, parse_image_size
-from monitoring.metrics import FLMetricsRecorder
+from monitoring.metrics import FLMetricsRecorder, compute_metrics_from_confusion_matrix
 from utils.path_utils import sanitize_run_name
 from monitoring.network import get_device_ipv4
 
@@ -437,6 +434,7 @@ def _get_evaluate_fn(
         total_loss = 0.0
         correct = 0
         total = 0
+        cm = np.zeros((num_classes, num_classes), dtype=np.int64)
 
         with torch.no_grad():
             for images, labels in test_loader:
@@ -449,25 +447,71 @@ def _get_evaluate_fn(
                 total += labels.size(0)
                 correct += (predicted == labels).sum().item()
 
+                labels_np = labels.detach().cpu().numpy().astype(np.int64, copy=False)
+                preds_np = predicted.detach().cpu().numpy().astype(np.int64, copy=False)
+                valid_mask = (
+                    (labels_np >= 0) & (labels_np < num_classes)
+                    & (preds_np >= 0) & (preds_np < num_classes)
+                )
+                if np.any(valid_mask):
+                    np.add.at(cm, (labels_np[valid_mask], preds_np[valid_mask]), 1)
+
         avg_loss = total_loss / total if total > 0 else 0.0
         accuracy = correct / total if total > 0 else 0.0
 
+        report = None
+        is_new_bta = False
         if recorder is not None:
+            prev_bta = recorder.bta
+            prev_bta_round = recorder.bta_round
             recorder.record_eval_results(
                 server_round=server_round,
                 loss=avg_loss,
                 accuracy=accuracy,
                 is_server_eval=True,
             )
+            if (
+                server_round > 0
+                and cm.sum() > 0
+                and hasattr(recorder, "record_accumulated_confusion_matrix")
+            ):
+                is_new_bta = (
+                    recorder.bta_round == server_round
+                    and (prev_bta_round == 0 or recorder.bta > prev_bta + 1e-5)
+                )
+                report = recorder.record_accumulated_confusion_matrix(
+                    server_round=server_round,
+                    cm_total=cm,
+                    is_new_bta=is_new_bta,
+                )
+
+        if report is None and cm.sum() > 0:
+            report = compute_metrics_from_confusion_matrix(cm)
+
+        bta_tag = " [NEW BTA]" if is_new_bta else ""
+        cls_line = (
+            f"  Macro Precision: {report['precision']:.4f} | "
+            f"Recall: {report['recall']:.4f} | "
+            f"F1: {report['f1_score']:.4f}{bta_tag}\n"
+            if report is not None
+            else ""
+        )
 
         print(
             f"\n{'='*60}\n"
             f"  [Server] Round {server_round} Global Evaluation\n"
             f"  Loss: {avg_loss:.4f} | Accuracy: {accuracy:.4f} ({accuracy*100:.2f}%)\n"
+            f"{cls_line}"
             f"{'='*60}\n"
         )
 
-        return float(avg_loss), {"accuracy": float(accuracy)}
+        metrics_out: Dict[str, Scalar] = {"accuracy": float(accuracy)}
+        if report is not None:
+            metrics_out["precision"] = float(report["precision"])
+            metrics_out["recall"] = float(report["recall"])
+            metrics_out["f1_score"] = float(report["f1_score"])
+
+        return float(avg_loss), metrics_out
 
     return evaluate
 
@@ -480,8 +524,8 @@ def _make_on_fit_config_fn(
     strategy_name: str = "fedavg",
     total_rounds: int = 50,
     local_epochs: int = 5,
-    learning_rate: float = 0.001,
-    lr_mode: str = "client_loss",
+    learning_rate: float = 0.01,
+    lr_mode: str = "fixed",
     lr_decay_steps: int = 3,
     lr_decay_gamma: float = 0.5,
     server_lr_min: float = 1e-5,
@@ -489,15 +533,15 @@ def _make_on_fit_config_fn(
     client_lr_patience: int = 2,
     client_lr_factor: float = 0.5,
     client_lr_min: float = 1e-6,
-    optimizer: str = "adam",
-    momentum: float = 0.0,
+    optimizer: str = "sgd",
+    momentum: float = 0.9,
+    weight_decay: float = 1e-4,
     fedsol_rho: float = 2.0,
     fedsol_target: str = "head",
     fedsol_loss_type: str = "kl",
     fedsol_temperature: float = 3.0,
     fedsol_adaptive: bool = False,
     clip_grad_norm: Optional[float] = None,
-    switch_round: Optional[int] = None,
 ):
     """Create a function that calculates and sends training config to clients each round."""
     mode = str(lr_mode).lower().strip()
@@ -514,6 +558,7 @@ def _make_on_fit_config_fn(
             "initial_lr": float(learning_rate),
             "optimizer": opt_name,
             "momentum": float(momentum),
+            "weight_decay": float(weight_decay),
         }
 
         if proximal_mu > 0.0:
@@ -528,9 +573,6 @@ def _make_on_fit_config_fn(
 
         if clip_grad_norm is not None and clip_grad_norm > 0:
             config["clip_grad_norm"] = float(clip_grad_norm)
-
-        if strategy_name.lower() in ("fedswitch", "fed_switch") and switch_round is not None:
-            config["switch_round"] = int(switch_round)
 
         if mode == "fixed":
             config["learning_rate"] = float(learning_rate)
@@ -697,17 +739,17 @@ def main():
     parser.add_argument(
         "--lr_mode",
         type=str,
-        default=yaml_cfg.get("lr_mode", "client_loss"),
+        default=yaml_cfg.get("lr_mode", "fixed"),
         choices=["client_loss", "server_decay", "fixed"],
-        help=f"LR schedule mode: 'client_loss' | 'server_decay' | 'fixed' (default: {yaml_cfg.get('lr_mode', 'client_loss')})",
+        help=f"LR schedule mode: 'client_loss' | 'server_decay' | 'fixed' (default: {yaml_cfg.get('lr_mode', 'fixed')})",
     )
     parser.add_argument(
         "--learning_rate",
         "--lr",
         type=float,
-        default=yaml_cfg.get("learning_rate", 0.001),
+        default=yaml_cfg.get("learning_rate", 0.01),
         dest="learning_rate",
-        help=f"Initial base learning rate (default: {yaml_cfg.get('learning_rate', 0.001)})",
+        help=f"Initial base learning rate (default: {yaml_cfg.get('learning_rate', 0.01)})",
     )
     parser.add_argument(
         "--lr_decay_steps",
@@ -876,27 +918,31 @@ def main():
         "--model",
         type=str,
         default=yaml_cfg.get("model", "baseline_bn"),
-        choices=["baseline", "paper", "classic_cnn", "baseline_bn", "baselinecnn_bn", "classic_bn"],
+        choices=[
+            "baseline", "paper", "classic_cnn",
+            "baseline_bn", "baselinecnn_bn", "classic_bn",
+            "mobilenet_v3_small", "mobilenetv3_small",
+        ],
         help=f"Model architecture to train (default: {yaml_cfg.get('model', 'baseline_bn')})",
     )
     parser.add_argument(
         "--optimizer",
         type=str,
-        default=yaml_cfg.get("optimizer", "adam"),
+        default=yaml_cfg.get("optimizer", "sgd"),
         choices=["adam", "sgd", "adamw"],
-        help=f"Client local optimizer type: 'adam' (default), 'sgd' (reproduces FedSLD paper), or 'adamw' (default: {yaml_cfg.get('optimizer', 'adam')})",
+        help=f"Client local optimizer type: 'sgd' (default), 'adam', or 'adamw' (default: {yaml_cfg.get('optimizer', 'sgd')})",
     )
     parser.add_argument(
         "--momentum",
         type=float,
-        default=yaml_cfg.get("momentum", 0.0),
-        help=f"SGD momentum parameter when --optimizer sgd is used (default: {yaml_cfg.get('momentum', 0.0)})",
+        default=yaml_cfg.get("momentum", 0.9),
+        help=f"SGD momentum parameter when --optimizer sgd is used (default: {yaml_cfg.get('momentum', 0.9)})",
     )
     parser.add_argument(
         "--weight_decay",
         type=float,
-        default=yaml_cfg.get("weight_decay", 0.0),
-        help=f"Weight decay penalty (default: {yaml_cfg.get('weight_decay', 0.0)})",
+        default=yaml_cfg.get("weight_decay", 1e-4),
+        help=f"Weight decay penalty (default: {yaml_cfg.get('weight_decay', 1e-4)})",
     )
     parser.add_argument(
         "--seed",
@@ -947,6 +993,7 @@ def main():
                         num_clients=args.min_clients,
                         seed=args.seed,
                         local_test=args.local_test,
+                        img_size=args.img_size,
                     )
                     if candidate_p.exists():
                         args.partition_path = str(candidate_p)
@@ -971,7 +1018,7 @@ def main():
     print(f"  Dataset      : {args.dataset} (Classes: {num_classes})")
     print(f"  Image Size   : {args.img_size}x{args.img_size}")
     print(f"  Model        : {args.model.upper()}")
-    print(f"  Optimizer    : {args.optimizer.upper()}" + (f" (momentum={args.momentum})" if args.optimizer == "sgd" else ""))
+    print(f"  Optimizer    : {args.optimizer.upper()}" + (f" (momentum={args.momentum})" if args.optimizer == "sgd" else "") + f" | weight_decay={args.weight_decay}")
     print(f"  Seed         : {args.seed}")
     print(f"  Strategy     : {args.strategy.upper()}")
     print(f"  Server IPv4  : {server_ipv4}")
@@ -1011,6 +1058,7 @@ def main():
         proximal_mu=args.proximal_mu if args.strategy == "fedprox" else None,
         model_name=args.model,
         model=initial_model,
+        dataset_name=args.dataset,
     )
 
     partition_path = getattr(args, "partition_path", None)
@@ -1053,13 +1101,13 @@ def main():
             client_lr_min=args.client_lr_min,
             optimizer=args.optimizer,
             momentum=args.momentum,
+            weight_decay=args.weight_decay,
             fedsol_rho=args.fedsol_rho,
             fedsol_target=args.fedsol_target,
             fedsol_loss_type=args.fedsol_loss_type,
             fedsol_temperature=args.fedsol_temperature,
             fedsol_adaptive=args.fedsol_adaptive,
             clip_grad_norm=args.clip_grad_norm,
-            switch_round=args.switch_round,
         ),
         "evaluate_metrics_aggregation_fn": _evaluate_metrics_aggregation_fn,
         "early_stop_patience": args.early_stop_patience,
@@ -1164,6 +1212,15 @@ def main():
         print(f"  BMCTA          : {summary['bmcta']*100:.2f}% (Round {summary.get('bmcta_round', 'N/A')})")
     if summary.get("bmcta_loss") is not None:
         print(f"  BMCTA Loss     : {summary['bmcta_loss']:.4f}")
+    if summary.get("bta") is not None:
+        print(f"  BTA            : {summary['bta']*100:.2f}% (Round {summary.get('bta_round', 'N/A')})")
+    if summary.get("bta_f1_score") is not None:
+        print(
+            f"  BTA P / R / F1 : "
+            f"Precision={summary.get('bta_precision', 0.0):.4f} | "
+            f"Recall={summary.get('bta_recall', 0.0):.4f} | "
+            f"F1={summary.get('bta_f1_score', 0.0):.4f}"
+        )
     if summary.get("best_eval_loss") is not None:
         print(f"  Best Eval Loss : {summary['best_eval_loss']:.4f}")
     if summary.get("final_eval_loss") is not None:
@@ -1197,6 +1254,7 @@ def main():
         "model": args.model,
         "optimizer": args.optimizer,
         "momentum": args.momentum,
+        "weight_decay": args.weight_decay,
         "seed": args.seed,
         "num_rounds_requested": args.rounds,
         "min_clients": args.min_clients,
@@ -1223,22 +1281,86 @@ def main():
 
     # Save model weights checkpoints
     best_pth_size = None
+    has_multi_bn_api = hasattr(strategy, "get_best_client_bn_states")
+    best_bn_states = strategy.get_best_client_bn_states() if has_multi_bn_api else {}
+    latest_bn_states = (
+        strategy.get_latest_client_bn_states()
+        if hasattr(strategy, "get_latest_client_bn_states")
+        else {}
+    )
+    in_channels = int(getattr(initial_model, "in_channels", 3))
+
     best_params = strategy.get_best_parameters()
     if best_params is not None:
         best_model = get_model(args.model, num_classes=num_classes, input_size=(args.img_size, args.img_size))
         set_parameters(best_model, parameters_to_ndarrays(best_params))
         best_model_path = os.path.join(save_dir, "best_model.pth")
-        torch.save(best_model.state_dict(), best_model_path)
-        best_pth_size = os.path.getsize(best_model_path) / 1024.0
-        print(f"  Saved Best Model Checkpoint: {os.path.basename(best_model_path)} ({best_pth_size:.2f} KB)")
+        if has_multi_bn_api and best_bn_states and any(best_bn_states.values()):
+            valid_best_bn = {cid: sd for cid, sd in best_bn_states.items() if sd}
+            from models.multi_bn import build_multi_bn_checkpoint
+            best_ckpt = build_multi_bn_checkpoint(
+                shared_state_dict=best_model.state_dict(),
+                client_bn_states=valid_best_bn,
+                model_name=args.model,
+                num_classes=num_classes,
+                in_channels=in_channels,
+                img_size=int(args.img_size),
+                dataset=args.dataset,
+                strategy=args.strategy,
+                best_round=summary.get("best_round"),
+            )
+            torch.save(best_ckpt, best_model_path)
+            best_pth_size = os.path.getsize(best_model_path) / 1024.0
+            print(
+                f"  Saved Best Model Checkpoint (Multi-BN, K={len(valid_best_bn)}): "
+                f"{os.path.basename(best_model_path)} ({best_pth_size:.2f} KB)"
+            )
+        else:
+            if has_multi_bn_api:
+                print(
+                    f"  [Notice] Model '{args.model}' has no cached BatchNorm states; "
+                    f"saving plain state_dict for {os.path.basename(best_model_path)}."
+                )
+            torch.save(best_model.state_dict(), best_model_path)
+            best_pth_size = os.path.getsize(best_model_path) / 1024.0
+            print(f"  Saved Best Model Checkpoint: {os.path.basename(best_model_path)} ({best_pth_size:.2f} KB)")
 
     if server.parameters is not None:
         final_model = get_model(args.model, num_classes=num_classes, input_size=(args.img_size, args.img_size))
         set_parameters(final_model, parameters_to_ndarrays(server.parameters))
         final_model_path = os.path.join(save_dir, "final_model.pth")
-        torch.save(final_model.state_dict(), final_model_path)
-        final_pth_size = os.path.getsize(final_model_path) / 1024.0
-        print(f"  Saved Final Model Checkpoint: {os.path.basename(final_model_path)} ({final_pth_size:.2f} KB)")
+        has_latest_bn = bool(latest_bn_states and any(latest_bn_states.values()))
+        has_best_bn = bool(best_bn_states and any(best_bn_states.values()))
+        final_bn_states = latest_bn_states if has_latest_bn else (best_bn_states if has_best_bn else {})
+        if has_multi_bn_api and final_bn_states and any(final_bn_states.values()):
+            valid_final_bn = {cid: sd for cid, sd in final_bn_states.items() if sd}
+            from models.multi_bn import build_multi_bn_checkpoint
+            final_ckpt = build_multi_bn_checkpoint(
+                shared_state_dict=final_model.state_dict(),
+                client_bn_states=valid_final_bn,
+                model_name=args.model,
+                num_classes=num_classes,
+                in_channels=in_channels,
+                img_size=int(args.img_size),
+                dataset=args.dataset,
+                strategy=args.strategy,
+                best_round=None,
+            )
+            torch.save(final_ckpt, final_model_path)
+            final_pth_size = os.path.getsize(final_model_path) / 1024.0
+            print(
+                f"  Saved Final Model Checkpoint (Multi-BN, K={len(valid_final_bn)}): "
+                f"{os.path.basename(final_model_path)} ({final_pth_size:.2f} KB)"
+            )
+        else:
+            if has_multi_bn_api:
+                print(
+                    f"  [Notice] Model '{args.model}' has no cached BatchNorm states; "
+                    f"saving plain state_dict for {os.path.basename(final_model_path)}."
+                )
+            torch.save(final_model.state_dict(), final_model_path)
+            final_pth_size = os.path.getsize(final_model_path) / 1024.0
+            print(f"  Saved Final Model Checkpoint: {os.path.basename(final_model_path)} ({final_pth_size:.2f} KB)")
         if best_pth_size is None:
             best_pth_size = final_pth_size
 

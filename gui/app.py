@@ -136,7 +136,7 @@ class FLOrchestratorDashboard(ctk.CTk):
 
         lbl_brand_orch = ctk.CTkLabel(
             brand_top,
-            text="Orchestrater",
+            text="Orchestrator",
             font=ctk.CTkFont(size=16, weight="bold"),
             text_color=T.ACCENT,
         )

@@ -3,7 +3,6 @@ import copy
 import tkinter as tk
 import customtkinter as ctk
 import threading
-from pathlib import Path
 from typing import Callable, Optional, Dict, Any, List
 from gui.config_manager import (
     PROJECT_ROOT,
@@ -852,6 +851,7 @@ class ClientTab(ctk.CTkFrame):
         custom_path = self._get_custom_partition_path()
 
         if self.partition_confirmed:
+            lt = bool(self.advanced_config.get("local_test", True))
             self.inspector.update_distribution(
                 dataset=ds,
                 partition_mode=pm,
@@ -859,6 +859,7 @@ class ClientTab(ctk.CTkFrame):
                 custom_path=custom_path or None,
                 num_clients=nc,
                 seed=seed,
+                local_test=lt,
             )
         else:
             self.inspector.show_unconfirmed(num_clients=nc, dataset=ds, partition_mode=pm, client_id=cid, seed=seed)
@@ -929,9 +930,18 @@ class ClientTab(ctk.CTkFrame):
         ds = self.fields["dataset"].get()
         pm = self.fields["partition_mode"].get()
         seed = int(self.fields["seed"].get().strip()) if self.fields["seed"].get().strip().isdigit() else 42
-        self._trigger_partition_generation(dataset=ds, partition_mode=pm, num_clients=nc, seed=seed)
+        img_size = parse_image_size(self.fields["img_size"].get())
+        self._trigger_partition_generation(dataset=ds, partition_mode=pm, num_clients=nc, seed=seed, img_size=img_size)
 
-    def _trigger_partition_generation(self, dataset: str, partition_mode: str, num_clients: int, seed: int, on_complete_callback=None):
+    def _trigger_partition_generation(
+        self,
+        dataset: str,
+        partition_mode: str,
+        num_clients: int,
+        seed: int,
+        on_complete_callback=None,
+        img_size: Optional[int] = None,
+    ):
         if self.is_generating_partition:
             return
         self.is_generating_partition = True
@@ -945,6 +955,9 @@ class ClientTab(ctk.CTkFrame):
 
         py_exe = self.get_python_exe() if self.get_python_exe else get_default_venv_path()
         lt = bool(self.advanced_config.get("local_test", True))
+        resolved_img_size = parse_image_size(
+            img_size if img_size is not None else self.fields["img_size"].get()
+        )
 
         def worker():
             ok, msg = generate_partition_subprocess(
@@ -954,6 +967,7 @@ class ClientTab(ctk.CTkFrame):
                 seed=seed,
                 local_test=lt,
                 python_exe=py_exe,
+                img_size=resolved_img_size,
             )
             def done():
                 self.is_generating_partition = False
@@ -972,6 +986,7 @@ class ClientTab(ctk.CTkFrame):
                         custom_path=custom_path or None,
                         num_clients=num_clients,
                         seed=seed,
+                        local_test=lt,
                     )
                     self.btn_gen_partition.configure(state="disabled", fg_color=T.BORDER)
                     self.lbl_partition_status.configure(
@@ -1024,14 +1039,13 @@ class ClientTab(ctk.CTkFrame):
             cmd.extend(["--client_dir", c_dir])
 
         # 3. Pin Memory
-        if not adv.get("pin_memory", True):
-            cmd.append("--no-pin_memory")
+        cmd.append("--pin_memory" if adv.get("pin_memory", True) else "--no-pin_memory")
 
         # 4. Augmentation
         if adv.get("augment", False):
-            cmd.append("--augment")
+            cmd.extend(["--augment", "--random_crop", "--random_flip"])
         else:
-            cmd.append("--no-augment")
+            cmd.extend(["--no-augment", "--no-random_crop", "--no-random_flip"])
 
         # 5. Local Test
         if adv.get("local_test", True):
@@ -1077,8 +1091,7 @@ class ClientTab(ctk.CTkFrame):
             cmd.extend(["--fedsol_target", str(adv.get("fedsol_target", "head"))])
             cmd.extend(["--fedsol_loss_type", str(adv.get("fedsol_loss_type", "kl"))])
             cmd.extend(["--fedsol_temperature", str(adv.get("fedsol_temperature", "3.0"))])
-            if adv.get("fedsol_adaptive", False):
-                cmd.append("--fedsol_adaptive")
+            cmd.append("--fedsol_adaptive" if adv.get("fedsol_adaptive", False) else "--no-fedsol_adaptive")
 
         return cmd
 
@@ -1094,8 +1107,9 @@ class ClientTab(ctk.CTkFrame):
         pm = self.fields["partition_mode"].get()
         seed = int(self.fields["seed"].get().strip()) if self.fields["seed"].get().strip().isdigit() else 42
         custom_path = self._get_custom_partition_path()
+        lt = bool(self.advanced_config.get("local_test", True))
 
-        exists, p_file = check_partition_exists(ds, pm, nc, seed, custom_path or None)
+        exists, p_file = check_partition_exists(ds, pm, nc, seed, custom_path or None, local_test=lt)
         if exists:
             self._confirm_and_inspect_partition()
             self.on_start(self.build_command(python_exe=""))
@@ -1111,6 +1125,7 @@ class ClientTab(ctk.CTkFrame):
                 num_clients=nc,
                 seed=seed,
                 on_complete_callback=lambda: self.on_start(self.build_command(python_exe="")),
+                img_size=parse_image_size(self.fields["img_size"].get()),
             )
 
     def _on_stop_click(self):

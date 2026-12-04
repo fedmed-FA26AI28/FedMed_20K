@@ -156,9 +156,9 @@ class SCAFFOLDStrategy(FedStrategyBase):
             for l_idx in range(self.num_layers):
                 aggregated_model[l_idx] += p_i * np.asarray(y_i[l_idx], dtype=np.float64)
 
-        # Cast back to original layer dtypes (e.g. integer buffers like num_batches_tracked)
+        # Cast back to original layer dtypes (rounding integer buffers like num_batches_tracked)
         final_model = [
-            arr.astype(g.dtype)
+            np.rint(arr).astype(g.dtype) if np.issubdtype(g.dtype, np.integer) else arr.astype(g.dtype)
             for arr, g in zip(aggregated_model, self._current_global_params)
         ]
 

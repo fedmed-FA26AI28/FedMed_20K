@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import tkinter as tk
@@ -30,6 +31,11 @@ from inference.engine import (
     export_evaluation_json,
     inspect_checkpoint,
 )
+from models.multi_bn import DEFAULT_ROUTING_MODE, MultiBNWrapper
+
+ROUTING_MODE_TO_LABEL: Dict[str, str] = {
+    "min_entropy": "Min Entropy",
+}
 
 
 class InferenceTab(ctk.CTkFrame):
@@ -67,6 +73,7 @@ class InferenceTab(ctk.CTkFrame):
         self._is_predicting: bool = False
         self._is_evaluating: bool = False
         self._cancel_event: Optional[threading.Event] = None
+        self._inspect_seq: int = 0
 
         self._resize_after_id: Optional[str] = None
         self._syncing_host: bool = False
@@ -74,6 +81,7 @@ class InferenceTab(ctk.CTkFrame):
         self._summary_value_labels: Dict[str, ctk.CTkLabel] = {}
         self._prob_row_widgets: List[ctk.CTkFrame] = []
         self._table_row_widgets: List[ctk.CTkFrame] = []
+        self._multibn_visible: bool = False
 
         self._build_ui()
         self.refresh_checkpoints(select_latest=True)
@@ -239,8 +247,8 @@ class InferenceTab(ctk.CTkFrame):
 
         self.cmb_model_arch = ctk.CTkComboBox(
             row2,
-            values=["Auto", "baseline_bn", "baseline"],
-            width=128,
+            values=["Auto", "baseline_bn", "baseline", "mobilenet_v3_small"],
+            width=148,
             height=28,
             font=ctk.CTkFont(size=11),
             fg_color=T.SURFACE,
@@ -295,6 +303,21 @@ class InferenceTab(ctk.CTkFrame):
             command=self._load_selected_model_async,
         )
         self.btn_load_model.pack(side="right")
+
+        # Row 3 (hidden by default): Multi-BN Routing info strip
+        self.multibn_row = ctk.CTkFrame(card, fg_color=T.SURFACE, corner_radius=8)
+        self.multibn_row.pack(fill="x", padx=12, pady=(0, 10))
+
+        self.lbl_multibn_info = ctk.CTkLabel(
+            self.multibn_row,
+            text="Multi-BN Wrapper (K=0 branches) · Routing: Min Entropy",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=T.ACCENT,
+            anchor="w",
+        )
+        self.lbl_multibn_info.pack(side="left", padx=(10, 14), pady=6)
+
+        self.multibn_row.pack_forget()
 
     def _build_mode_switcher_row(self):
         strip = ctk.CTkFrame(self, fg_color="transparent")
@@ -497,6 +520,16 @@ class InferenceTab(ctk.CTkFrame):
             pady=4,
         )
         self.lbl_pred_conf.pack(side="right")
+
+        self.lbl_pred_routing = ctk.CTkLabel(
+            banner,
+            text="",
+            font=ctk.CTkFont(family=T.MONO_FONT, size=10),
+            text_color=T.ACCENT,
+            anchor="w",
+        )
+        self.lbl_pred_routing.pack(fill="x", padx=12, pady=(0, 8))
+        self.lbl_pred_routing.pack_forget()
 
         ctk.CTkLabel(
             right_card,
@@ -1020,27 +1053,105 @@ class InferenceTab(ctk.CTkFrame):
         if path:
             self._inspect_checkpoint_hint(path)
 
+    def _is_multibn_loaded(self) -> bool:
+        return isinstance(self.engine.model, MultiBNWrapper) or bool(
+            isinstance(self._loaded_info, dict) and self._loaded_info.get("is_multi_bn")
+        )
+
+    def _selected_routing_mode(self) -> str:
+        return DEFAULT_ROUTING_MODE
+
+    def _set_multibn_controls_visible(
+        self,
+        visible: bool,
+        num_branches: int = 0,
+    ):
+        self._multibn_visible = bool(visible)
+        if not hasattr(self, "multibn_row"):
+            return
+        if visible:
+            self.lbl_multibn_info.configure(
+                text=f"Multi-BN Wrapper (K={int(num_branches)} branches) · Routing: Min Entropy"
+            )
+            if not self.multibn_row.winfo_manager():
+                self.multibn_row.pack(fill="x", padx=12, pady=(0, 10))
+        else:
+            self.multibn_row.pack_forget()
+
+    def _apply_loaded_model_info(self, info: Dict[str, Any]):
+        """Update UI badges and Multi-BN controls after a checkpoint has been loaded."""
+        self._loaded_info = info
+        if info.get("dataset_name") in DATASETS:
+            self.cmb_dataset.set(info["dataset_name"])
+        if info.get("img_size") is not None:
+            self.cmb_img_size.set(format_image_size(info["img_size"]))
+        dev_label = str(info["device"]).upper()
+        if info.get("is_multi_bn"):
+            k_branches = int(info.get("num_bn_clients", 0))
+            badge = (
+                f"Loaded · {info['model_name']} · Multi-BN (K={k_branches}) · "
+                f"{info['num_classes']} cls · {info['img_size']}×{info['img_size']} · {dev_label}"
+            )
+            self._set_multibn_controls_visible(
+                True,
+                num_branches=k_branches,
+            )
+        else:
+            badge = f"Loaded · {info['model_name']} · {info['num_classes']} cls · {info['img_size']}×{info['img_size']} · {dev_label}"
+            self._set_multibn_controls_visible(False)
+
+        self.lbl_model_status.configure(text=badge, text_color=T.SUCCESS, fg_color=T.SUCCESS_SURFACE)
+        self.lbl_ckpt_hint.configure(
+            text=f"{info['filename']} ({info['total_params']:,} params) ready for inference.",
+            text_color=T.MUTED,
+        )
+        self._notify_state_change()
+
     def _inspect_checkpoint_hint(self, ckpt_path: str):
         """Quickly inspect checkpoint metadata on a background thread to prefill Dataset & Arch."""
+        self._inspect_seq += 1
+        req_seq = self._inspect_seq
+
         def _worker():
             try:
                 info = inspect_checkpoint(ckpt_path)
             except Exception as exc:
                 msg = f"Inspect warning: {exc}"
-                self._safe_after(lambda: self.lbl_ckpt_hint.configure(text=msg, text_color=T.WARNING))
+
+                def _on_warn():
+                    if req_seq != self._inspect_seq:
+                        return
+                    current_path = self._checkpoint_label_to_path.get(self.cmb_checkpoint.get())
+                    if current_path != ckpt_path:
+                        return
+                    self.lbl_ckpt_hint.configure(text=msg, text_color=T.WARNING)
+
+                self._safe_after(_on_warn)
                 return
 
             def _apply():
-                if info.inferred_dataset and info.inferred_dataset in DATASETS:
-                    self.cmb_dataset.set(info.inferred_dataset)
-                self.cmb_img_size.set(format_image_size(info.img_size))
-                self.cmb_model_arch.set(info.model_name)
-                hint = (
-                    f"Detected {info.model_name} · {info.num_classes} classes · {info.img_size}×{info.img_size} "
-                    f"({info.inferred_dataset or 'unknown dataset'}) · format: {info.checkpoint_format}"
+                if req_seq != self._inspect_seq:
+                    return
+                current_path = self._checkpoint_label_to_path.get(self.cmb_checkpoint.get())
+                if current_path != ckpt_path:
+                    return
+                already_loaded = bool(
+                    self.engine.loaded_path
+                    and os.path.normcase(os.path.abspath(self.engine.loaded_path))
+                    == os.path.normcase(os.path.abspath(ckpt_path))
                 )
-                self.lbl_ckpt_hint.configure(text=hint, text_color=T.MUTED)
-                self._notify_state_change()
+                if not already_loaded:
+                    if info.inferred_dataset and info.inferred_dataset in DATASETS:
+                        self.cmb_dataset.set(info.inferred_dataset)
+                    self.cmb_img_size.set(format_image_size(info.img_size))
+                    self.cmb_model_arch.set(info.model_name)
+                    mbn_part = f" · Multi-BN (K={info.num_bn_clients})" if info.is_multi_bn else ""
+                    hint = (
+                        f"Detected {info.model_name}{mbn_part} · {info.num_classes} classes · {info.img_size}×{info.img_size} "
+                        f"({info.inferred_dataset or 'unknown dataset'}) · format: {info.checkpoint_format}"
+                    )
+                    self.lbl_ckpt_hint.configure(text=hint, text_color=T.MUTED)
+                    self._notify_state_change()
 
             self._safe_after(_apply)
 
@@ -1058,6 +1169,7 @@ class InferenceTab(ctk.CTkFrame):
         dataset_val = self.cmb_dataset.get().strip().lower()
         arch_val = self.cmb_model_arch.get().strip().lower()
         device_val = self.cmb_device.get().strip().lower()
+        selected_img_sz = self._selected_img_size()
 
         self._is_loading_model = True
         self.btn_load_model.configure(state="disabled", text="Loading...")
@@ -1065,12 +1177,14 @@ class InferenceTab(ctk.CTkFrame):
 
         def _worker():
             try:
+                inspection = inspect_checkpoint(ckpt_path)
+                load_img_size = None if inspection.img_size_fixed else selected_img_sz
                 info = self.engine.load_model(
                     checkpoint_path=ckpt_path,
                     model_name=arch_val,
                     dataset_name=dataset_val,
                     device=device_val,
-                    img_size=None,
+                    img_size=load_img_size,
                 )
             except Exception as exc:
                 err_msg = str(exc)
@@ -1088,20 +1202,8 @@ class InferenceTab(ctk.CTkFrame):
 
             def _on_ok():
                 self._is_loading_model = False
-                self._loaded_info = info
                 self.btn_load_model.configure(state="normal", text="Load Model")
-                if info.get("dataset_name") in DATASETS:
-                    self.cmb_dataset.set(info["dataset_name"])
-                if info.get("img_size") is not None:
-                    self.cmb_img_size.set(format_image_size(info["img_size"]))
-                dev_label = str(info["device"]).upper()
-                badge = f"Loaded · {info['model_name']} · {info['num_classes']} cls · {info['img_size']}×{info['img_size']} · {dev_label}"
-                self.lbl_model_status.configure(text=badge, text_color=T.SUCCESS, fg_color=T.SUCCESS_SURFACE)
-                self.lbl_ckpt_hint.configure(
-                    text=f"{info['filename']} ({info['total_params']:,} params) ready for inference.",
-                    text_color=T.MUTED,
-                )
-                self._notify_state_change()
+                self._apply_loaded_model_info(info)
 
             self._safe_after(_on_ok)
 
@@ -1146,12 +1248,22 @@ class InferenceTab(ctk.CTkFrame):
         return 28
 
     def _on_img_size_changed(self, _val: str):
-        if self._current_image_source is not None and isinstance(self._current_image_source, Image.Image):
-            self._update_image_preview(
-                self._current_image_source,
-                self._current_image_desc or "Selected Image",
-                ground_truth=self._current_ground_truth,
-            )
+        src = self._current_image_source
+        if src is not None:
+            pil_img: Optional[Image.Image] = None
+            if isinstance(src, Image.Image):
+                pil_img = src
+            elif isinstance(src, (str, Path)) and os.path.isfile(str(src)):
+                try:
+                    pil_img = self.engine.load_image_file(src)
+                except Exception:
+                    pil_img = None
+            if pil_img is not None:
+                self._update_image_preview(
+                    pil_img,
+                    self._current_image_desc or "Selected Image",
+                    ground_truth=self._current_ground_truth,
+                )
         self._notify_state_change()
 
     def _load_random_val_sample_async(self):
@@ -1203,11 +1315,16 @@ class InferenceTab(ctk.CTkFrame):
         else:
             disp.thumbnail((box_size, box_size), Image.Resampling.LANCZOS)
 
-        target_sz = (
-            self._loaded_info.get("img_size")
-            if isinstance(self._loaded_info, dict) and self._loaded_info.get("img_size")
-            else self._selected_img_size()
+        default_fixed = bool(self.engine.inspection.img_size_fixed) if self.engine.inspection is not None else False
+        loaded_fixed = (
+            bool(self._loaded_info.get("img_size_fixed", default_fixed))
+            if isinstance(self._loaded_info, dict)
+            else default_fixed
         )
+        if loaded_fixed and isinstance(self._loaded_info, dict) and self._loaded_info.get("img_size"):
+            target_sz = self._loaded_info["img_size"]
+        else:
+            target_sz = self._selected_img_size()
         self._preview_ctk_image = ctk.CTkImage(light_image=disp, dark_image=disp, size=disp.size)
         self.lbl_img_preview.configure(image=self._preview_ctk_image, text="")
         self.lbl_img_meta.configure(
@@ -1245,13 +1362,20 @@ class InferenceTab(ctk.CTkFrame):
         img_sz = self._selected_img_size()
         gt_idx = self._current_ground_truth
         src_desc = self._current_image_desc
+        is_mbn = self._is_multibn_loaded()
+        routing_mode = self._selected_routing_mode() if is_mbn else None
 
         self._is_predicting = True
         self.btn_run_single.configure(state="disabled", text="...")
 
         def _worker():
             try:
-                res = self.engine.predict_image(image_source=image_source, dataset_name=ds, img_size=img_sz)
+                res = self.engine.predict_image(
+                    image_source=image_source,
+                    dataset_name=ds,
+                    img_size=img_sz,
+                    routing_mode=routing_mode,
+                )
             except Exception as exc:
                 err = str(exc)
 
@@ -1293,6 +1417,21 @@ class InferenceTab(ctk.CTkFrame):
         )
         self.lbl_pred_conf.configure(text=f"{result.confidence * 100.0:.2f}%")
         self.lbl_pred_latency.configure(text=f"Latency: {result.latency_ms:.2f} ms")
+
+        ri = result.routing_info
+        if isinstance(ri, dict):
+            mode = str(ri.get("routing_mode", DEFAULT_ROUTING_MODE))
+            mode_lbl = ROUTING_MODE_TO_LABEL.get(mode, mode)
+            k_branches = int(ri.get("num_branches", 0))
+            ent = float(ri.get("selected_entropy", ri.get("mean_entropy", 0.0)))
+            cid = ri.get("selected_client_id", ri.get("min_entropy_client_id", "?"))
+            routing_txt = f"Routing: {mode_lbl} → Client {cid} | H={ent:.4f} | K={k_branches}"
+            self.lbl_pred_routing.configure(text=routing_txt)
+            if not self.lbl_pred_routing.winfo_manager():
+                self.lbl_pred_routing.pack(fill="x", padx=12, pady=(0, 8))
+        else:
+            self.lbl_pred_routing.configure(text="")
+            self.lbl_pred_routing.pack_forget()
 
         if ground_truth is not None:
             from inference.engine import get_class_names
@@ -1397,6 +1536,8 @@ class InferenceTab(ctk.CTkFrame):
         img_sz = self._selected_img_size()
         split = self._selected_eval_split()
         batch_size = self._parse_batch_size()
+        is_mbn = self._is_multibn_loaded()
+        routing_mode = self._selected_routing_mode() if is_mbn else None
 
         self._cancel_event = threading.Event()
         self._is_evaluating = True
@@ -1404,8 +1545,13 @@ class InferenceTab(ctk.CTkFrame):
         self.btn_cancel_eval.configure(state="normal")
         self.btn_load_model.configure(state="disabled")
         self.eval_progress.set(0.0)
+        mbn_prep = (
+            f" · Multi-BN {ROUTING_MODE_TO_LABEL.get(routing_mode or DEFAULT_ROUTING_MODE, routing_mode)}"
+            if is_mbn
+            else ""
+        )
         self.lbl_eval_progress.configure(
-            text=f"Preparing {ds} {img_sz}x{img_sz} ({split}) dataset...",
+            text=f"Preparing {ds} {img_sz}x{img_sz} ({split}){mbn_prep} dataset...",
             text_color=T.TEXT,
         )
 
@@ -1437,6 +1583,7 @@ class InferenceTab(ctk.CTkFrame):
                     progress_cb=_on_progress,
                     cancel_event=self._cancel_event,
                     img_size=img_sz,
+                    routing_mode=routing_mode,
                 )
             except InterruptedError:
                 def _on_cancel():
@@ -1484,10 +1631,16 @@ class InferenceTab(ctk.CTkFrame):
         """Update summary chips, confusion matrix / bar chart, and per-class metrics table."""
         self._last_eval_result = result
         self.eval_progress.set(1.0)
+        routing_suffix = ""
+        if isinstance(result.routing_info, dict):
+            rmode = str(result.routing_info.get("routing_mode", DEFAULT_ROUTING_MODE))
+            rmode_lbl = ROUTING_MODE_TO_LABEL.get(rmode, rmode)
+            k_br = int(result.routing_info.get("num_branches", 0))
+            routing_suffix = f" · Multi-BN {rmode_lbl} (K={k_br})"
         self.lbl_eval_progress.configure(
             text=(
                 f"Done: {result.correct_samples:,} / {result.total_samples:,} correct "
-                f"on {result.dataset_name} ({result.split}) in {result.elapsed_seconds:.2f}s"
+                f"on {result.dataset_name} ({result.split}) in {result.elapsed_seconds:.2f}s{routing_suffix}"
             ),
             text_color=T.SUCCESS,
         )
@@ -1797,8 +1950,13 @@ class InferenceTab(ctk.CTkFrame):
         """Return summary values for the dashboard's 4 top KPI cards."""
         if self._loaded_info is not None:
             model_val = self._loaded_info.get("filename", "Loaded")
+            mbn_tag = (
+                f" · Multi-BN (K={self._loaded_info.get('num_bn_clients', 0)})"
+                if self._loaded_info.get("is_multi_bn")
+                else ""
+            )
             model_sub = (
-                f"{self._loaded_info.get('model_name', 'model')} · "
+                f"{self._loaded_info.get('model_name', 'model')}{mbn_tag} · "
                 f"{str(self._loaded_info.get('device', 'cpu')).upper()}"
             )
             num_cls = self._loaded_info.get("num_classes", "?")

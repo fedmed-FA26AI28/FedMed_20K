@@ -565,6 +565,19 @@ class FedStrategyBase(FlwrFedAvg):
         failures: List[Union[Tuple[ClientProxy, Any], BaseException]],
     ) -> Tuple[Optional[float], Dict[str, Scalar]]:
         """Aggregate evaluation results and check early stopping condition."""
+        if not results or all(
+            int(getattr(eval_res, "num_examples", 0) or 0) <= 0 for _, eval_res in results
+        ):
+            if results:
+                log(
+                    WARNING,
+                    "[%s] Round %d Eval: all %d reporting clients have 0 evaluation samples; skipping aggregation.",
+                    self.strategy_name,
+                    server_round,
+                    len(results),
+                )
+            return None, {}
+
         loss_aggregated, metrics_aggregated = super().aggregate_evaluate(
             server_round, results, failures
         )
@@ -610,12 +623,12 @@ class FedStrategyBase(FlwrFedAvg):
                 )
 
         if loss_aggregated is not None and metrics_aggregated:
-            eval_metric_val = metrics_aggregated.get(self.early_stop_metric)
-            if eval_metric_val is not None:
+            eval_acc_val = metrics_aggregated.get("accuracy")
+            if eval_acc_val is not None:
                 self.recorder.record_eval_results(
                     server_round=server_round,
                     loss=loss_aggregated,
-                    accuracy=float(eval_metric_val),
+                    accuracy=float(eval_acc_val),
                     is_server_eval=False,
                 )
 

@@ -3,7 +3,12 @@ import argparse
 from pathlib import Path
 import yaml
 import numpy as np
-from datasets.medmnist_code import get_medmnist_datasets
+from datasets.medmnist_code import (
+    SUPPORTED_DATASETS,
+    SUPPORTED_IMAGE_SIZES,
+    get_medmnist_datasets,
+    parse_image_size,
+)
 from datasets.partition import (
     dirichlet_partition, pathological_partition, practical_partition,
     save_partition, visualize_partition, get_partition_plot_path
@@ -25,15 +30,16 @@ DEFAULT_PARTITIONS = ["dirichlet_0.3", "dirichlet_0.1", "pathological", "practic
 DEFAULT_NUM_CLIENTS = 12
 DEFAULT_SEED = 42
 
-def run_one(dataset_name: str, partition_mode: str, num_clients: int, seed: int, local_test: bool = False):
+def run_one(dataset_name: str, partition_mode: str, num_clients: int, seed: int, local_test: bool = False, img_size: int = 28):
     """Run partition for one dataset and partition mode."""
+    resolved_size = parse_image_size(img_size)
     print(f"\n{'='*65}")
-    print(f"  Partitioning | dataset={dataset_name} | mode={partition_mode} | clients={num_clients} | seed={seed} | local_test={local_test}")
+    print(f"  Partitioning | dataset={dataset_name} | img_size={resolved_size}x{resolved_size} | mode={partition_mode} | clients={num_clients} | seed={seed} | local_test={local_test}")
     print(f"{'='*65}")
     
     # Load dataset
-    print(f"Loading {dataset_name} dataset...")
-    train_dataset, _, test_dataset, _ = get_medmnist_datasets(dataset_name, download=True)
+    print(f"Loading {dataset_name} dataset ({resolved_size}x{resolved_size})...")
+    train_dataset, _, test_dataset, _ = get_medmnist_datasets(dataset_name, download=True, img_size=resolved_size)
     print(f"Train size: {len(train_dataset)} samples | Test size: {len(test_dataset)} samples")
     
     # Run partition algorithm
@@ -86,6 +92,7 @@ def run_one(dataset_name: str, partition_mode: str, num_clients: int, seed: int,
         test_dataset=test_dataset if local_test else None,
         test_indices=test_partition if local_test else None,
         save_dir="data/partitions",
+        img_size=resolved_size,
     )
     
     # Save visualization plot
@@ -120,6 +127,7 @@ def main():
     cfg = load_yaml_config(pre_args.config)
 
     default_dataset = cfg.get("dataset", "bloodmnist")
+    default_img_size = parse_image_size(cfg.get("img_size", cfg.get("image_size", 28)))
     default_partition = cfg.get("partition_mode", cfg.get("partition", "dirichlet_0.3"))
     default_num_clients = cfg.get("num_clients", cfg.get("min_clients", DEFAULT_NUM_CLIENTS))
     default_seed = cfg.get("seed", DEFAULT_SEED)
@@ -130,7 +138,10 @@ def main():
         parents=[pre_parser],
     )
     parser.add_argument("--dataset", type=str, default=default_dataset,
-                        help=f"Dataset name (e.g., bloodmnist, pathmnist, organamnist) (default: {default_dataset})")
+                        help=f"Dataset name ({', '.join(SUPPORTED_DATASETS)}) (default: {default_dataset})")
+    parser.add_argument("--img_size", "--image_size", dest="img_size", type=int,
+                        choices=list(SUPPORTED_IMAGE_SIZES), default=default_img_size,
+                        help=f"MedMNIST image resolution ({', '.join(str(s) for s in SUPPORTED_IMAGE_SIZES)}) (default: {default_img_size})")
     parser.add_argument("--partition_mode", type=str, default=default_partition,
                         help=f"Partition mode (e.g., dirichlet_0.3, pathological, practical) (default: {default_partition})")
     parser.add_argument("--num_clients", type=int, default=default_num_clients,
@@ -147,11 +158,11 @@ def main():
         for ds in DEFAULT_DATASETS:
             for part in DEFAULT_PARTITIONS:
                 try:
-                    run_one(ds, part, args.num_clients, args.seed, local_test=args.local_test)
+                    run_one(ds, part, args.num_clients, args.seed, local_test=args.local_test, img_size=args.img_size)
                 except ValueError as e:
                     print(f"Skipping {ds} - {part} for {args.num_clients} clients: {e}")
     else:
-        run_one(args.dataset, args.partition_mode, args.num_clients, args.seed, local_test=args.local_test)
+        run_one(args.dataset, args.partition_mode, args.num_clients, args.seed, local_test=args.local_test, img_size=args.img_size)
         
     print("\nDone! Check data/partitions/ for JSON files and plots.")
 

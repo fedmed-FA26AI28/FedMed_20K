@@ -352,7 +352,8 @@ def practical_partition(dataset, num_clients: int, seed: int = 42,
 def save_partition(client_indices: List[List[int]], dataset,
                    dataset_name: str, partition_mode: str, seed: int, num_clients: int,
                    test_dataset=None, test_indices: Optional[List[List[int]]] = None,
-                   save_dir: str = "data/partitions") -> Path:
+                   save_dir: str = "data/partitions",
+                   img_size: Optional[int] = None) -> Path:
     save_path = Path(save_dir)
     save_path.mkdir(parents=True, exist_ok=True)
 
@@ -397,8 +398,10 @@ def save_partition(client_indices: List[List[int]], dataset,
         "total_samples": sum(len(idx) for idx in client_indices),
         "has_local_test": test_indices is not None,
         "total_test_samples": sum(len(idx) for idx in test_indices) if test_indices is not None else 0,
-        "clients": clients_data
     }
+    if img_size is not None:
+        result["img_size"] = int(img_size)
+    result["clients"] = clients_data
 
     has_test = test_indices is not None
     tag = "_localtest" if has_test else ""
@@ -516,11 +519,14 @@ def get_client_dataloader(dataset, client_indices: List[int],
     if pin_memory is None:
         pin_memory  = hw_cfg.get("pin_memory", False)
 
+    resolved_bs = int(batch_size)
     subset = Subset(dataset, client_indices)
+    drop_last = bool(shuffle) and len(subset) > resolved_bs and (len(subset) % resolved_bs == 1)
     return DataLoader(
         subset,
-        batch_size=batch_size,
+        batch_size=resolved_bs,
         shuffle=shuffle,
+        drop_last=drop_last,
         num_workers=num_workers,
         pin_memory=pin_memory
     )

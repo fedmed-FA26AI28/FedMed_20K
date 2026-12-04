@@ -465,8 +465,7 @@ class ServerTab(ctk.CTkFrame):
             cmd.extend(["--fedsol_target", str(adv.get("fedsol_target", "head"))])
             cmd.extend(["--fedsol_loss_type", str(adv.get("fedsol_loss_type", "kl"))])
             cmd.extend(["--fedsol_temperature", str(adv.get("fedsol_temperature", "3.0"))])
-            if adv.get("fedsol_adaptive", False):
-                cmd.append("--fedsol_adaptive")
+            cmd.append("--fedsol_adaptive" if adv.get("fedsol_adaptive", False) else "--no-fedsol_adaptive")
         if include_all_strats or "switch" in strat_lower:
             sw_r = str(adv.get("switch_round", "0")).strip()
             try:
@@ -484,9 +483,12 @@ class ServerTab(ctk.CTkFrame):
 
         self._append_opt_eval_common(cmd, adv, opt, include_sim_extras=True)
 
-        cmd.append("--server_eval" if adv.get("server_eval", True) else "--no-server_eval")
-        cmd.append("--local_test" if adv.get("local_test", False) else "--no-local_test")
-        cmd.append("--augment" if adv.get("augment", False) else "--no-augment")
+        cmd.append("--server_eval" if adv.get("server_eval", False) else "--no-server_eval")
+        cmd.append("--local_test" if adv.get("local_test", True) else "--no-local_test")
+        if adv.get("augment", False):
+            cmd.extend(["--augment", "--random_crop", "--random_flip"])
+        else:
+            cmd.extend(["--no-augment", "--no-random_crop", "--no-random_flip"])
 
         es_p = str(adv.get("early_stop_patience", "0")).strip()
         try:
@@ -555,8 +557,7 @@ class ServerTab(ctk.CTkFrame):
             cmd.extend(["--fedsol_target", str(adv.get("fedsol_target", "head"))])
             cmd.extend(["--fedsol_loss_type", str(adv.get("fedsol_loss_type", "kl"))])
             cmd.extend(["--fedsol_temperature", str(adv.get("fedsol_temperature", "3.0"))])
-            if adv.get("fedsol_adaptive", False):
-                cmd.append("--fedsol_adaptive")
+            cmd.append("--fedsol_adaptive" if adv.get("fedsol_adaptive", False) else "--no-fedsol_adaptive")
         elif "switch" in strat:
             sw_r = str(adv.get("switch_round", "0")).strip()
             try:
@@ -576,9 +577,8 @@ class ServerTab(ctk.CTkFrame):
         self._append_opt_eval_common(cmd, adv, self.fields["optimizer"].get(), include_sim_extras=False)
 
         # 5. Evaluation & Early Stopping
-        if not adv.get("server_eval", True):
-            cmd.append("--no-server_eval")
-        if adv.get("local_test", False):
+        cmd.append("--server_eval" if adv.get("server_eval", False) else "--no-server_eval")
+        if adv.get("local_test", True):
             cmd.append("--local_test")
         else:
             cmd.append("--no-local_test")

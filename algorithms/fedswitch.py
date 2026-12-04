@@ -10,7 +10,7 @@ FedSwitch mitigates class imbalance in federated medical imaging:
 1. Warm-up Phase (rounds 1 <= r <= R*): Aggregates client updates with standard FedAvg weights.
 2. Switching Round (R*): Estimates the global label histogram under client-level epsilon-DP.
    The optimal switching round is calculated via closed-form coverage:
-       R* = ceil( ln(1 - rho) / ln(1 - m/N) )
+       R* = floor( ln(1 - rho) / ln(1 - m/N) )
 3. Balanced Phase (rounds r > R*): Replaces dataset-size weights with inverse-frequency weights
    derived from the private histogram estimate, upweighting clients with rare pathologies.
 """
@@ -50,6 +50,32 @@ def _sample_discrete_laplace(scale: float, size: int = 1) -> np.ndarray:
     return (g1 - g2).astype(np.int64)
 
 
+def _clip_histogram_counts(counts: np.ndarray, c_bound: Optional[int]) -> np.ndarray:
+    """Clip label counts to L1-norm <= c_bound via proportional largest-remainder rounding.
+
+    Matches the official MICCAI FedSwitch privacy mechanism so each client's
+    histogram contribution has bounded L1-sensitivity C under epsilon-DP.
+    """
+    arr = np.maximum(np.asarray(counts, dtype=np.float64), 0.0)
+    if c_bound is None or int(c_bound) <= 0:
+        return arr.copy()
+    c_int = int(c_bound)
+    total = float(arr.sum())
+    if total <= float(c_int) or total <= 0.0:
+        return arr.copy()
+
+    raw = arr * (float(c_int) / total)
+    clipped = np.floor(raw).astype(np.int64)
+    remaining = c_int - int(clipped.sum())
+    if remaining > 0:
+        remainders = raw - clipped
+        # Tie-break deterministically by ascending class index (smallest index first)
+        order = sorted(range(len(arr)), key=lambda idx: (-float(remainders[idx]), idx))
+        for idx in order[:remaining]:
+            clipped[idx] += 1
+    return clipped.astype(np.float64)
+
+
 def compute_switching_round(
     total_clients: int,
     sampled_per_round: int,
@@ -58,7 +84,7 @@ def compute_switching_round(
 ) -> int:
     """Calculate the earliest communication round R* achieving target client coverage rho.
 
-    Formula: R* = ceil( log(1 - rho) / log(1 - m/N) )
+    Formula: R* = floor( log(1 - rho) / log(1 - m/N) )
     When m >= N (all clients participate every round), coverage is immediately 100%.
     In accordance with the FedSwitch paper's warm-up requirement (~20-25% of total budget),
     we allocate a 25% warm-up phase (e.g. Round 20 for 80 rounds, or 20 by default).
@@ -68,10 +94,10 @@ def compute_switching_round(
     if m >= N:
         if total_rounds is not None and int(total_rounds) > 0:
             return max(1, int(0.25 * int(total_rounds)))
-        return 20  # Paper-aligned default warm-up (e.g. R*=21 in MICCAI 2024 paper)
+        return 20  # Paper-aligned default warm-up (e.g. R*=21 in MICCAI paper)
     rho = min(max(float(coverage), 0.01), 0.999)
     ratio = 1.0 - (float(m) / float(N))
-    r_star = int(np.ceil(np.log(1.0 - rho) / np.log(ratio)))
+    r_star = int(np.floor(np.log(1.0 - rho) / np.log(ratio)))
     return max(r_star, 1)
 
 
@@ -120,7 +146,14 @@ class FedSwitchStrategy(FedStrategyBase):
         self.num_total_clients = int(num_total_clients)
         self.switch_coverage = float(switch_coverage)
         self.switch_epsilon = max(float(switch_epsilon), 1e-4)
-        self.switch_c_bound = int(switch_c_bound) if switch_c_bound is not None else 50
+        self.switch_c_bound: Optional[int] = (
+            int(switch_c_bound)
+            if (switch_c_bound is not None and int(switch_c_bound) > 0)
+            else None
+        )
+        self._effective_c_bound: int = (
+            self.switch_c_bound if self.switch_c_bound is not None else 50
+        )
         self.partition_path = Path(partition_path) if partition_path else None
         self.num_classes = int(num_classes) if num_classes is not None else None
         self.total_rounds = int(total_rounds) if total_rounds is not None else None
@@ -151,14 +184,6 @@ class FedSwitchStrategy(FedStrategyBase):
                 self.sampled_per_round,
                 self.switch_coverage,
                 self.weighting_mode,
-            )
-            log(
-                INFO,
-                "[FedSwitch] Auto-computed switch_round: R*=%d (N=%d, m=%d, coverage=%.2f)",
-                self.switch_round,
-                self.num_total_clients,
-                self.sampled_per_round,
-                self.switch_coverage,
             )
 
         # Client counts and estimated histogram
@@ -206,18 +231,34 @@ class FedSwitchStrategy(FedStrategyBase):
         except Exception as exc:
             log(WARNING, "[FedSwitch] Could not parse partition JSON: %s", exc)
 
+    def _resolve_effective_c_bound(self) -> int:
+        """Resolve contribution bound C: explicit config or min_i n_i per FedSwitch paper."""
+        if self.switch_c_bound is not None:
+            return self.switch_c_bound
+        totals = [
+            int(round(float(np.sum(c))))
+            for c in self.client_class_counts.values()
+            if float(np.sum(c)) > 0.0
+        ]
+        if totals:
+            return max(1, min(totals))
+        return 50
+
     def _estimate_dp_histogram(self) -> np.ndarray:
         """Estimate the global label histogram under client-level epsilon-DP with Discrete Laplace noise."""
         if self.num_classes is None:
             self.num_classes = 10
 
+        effective_c = self._resolve_effective_c_bound()
+        self._effective_c_bound = effective_c
+
         total_counts = np.zeros(self.num_classes, dtype=np.float64)
         for counts in self.client_class_counts.values():
             if len(counts) == self.num_classes:
-                total_counts += counts
+                total_counts += _clip_histogram_counts(counts, effective_c)
 
         # Compute noise scale C / epsilon
-        sensitivity = float(self.switch_c_bound)
+        sensitivity = float(effective_c)
         scale = sensitivity / self.switch_epsilon
         dp_noise = _sample_discrete_laplace(scale=scale, size=self.num_classes)
 
@@ -226,7 +267,7 @@ class FedSwitchStrategy(FedStrategyBase):
             INFO,
             "[FedSwitch] Reconstructed DP Global Histogram (eps=%.2f, C=%d): %s (noise=%s)",
             self.switch_epsilon,
-            self.switch_c_bound,
+            effective_c,
             [round(x, 1) for x in noisy_histogram.tolist()],
             dp_noise.tolist(),
         )
@@ -257,6 +298,8 @@ class FedSwitchStrategy(FedStrategyBase):
     ) -> Tuple[Optional[Parameters], Dict[str, Scalar]]:
         """Aggregate model updates using FedAvg (round <= R*) or Balanced Aggregation (round > R*)."""
         if not results:
+            return None, {}
+        if not self.accept_failures and failures:
             return None, {}
 
         # Harvest client class distribution reports if sent via metrics
@@ -310,7 +353,8 @@ class FedSwitchStrategy(FedStrategyBase):
 
             # Compute distribution-aware score mu_i
             if self.weighting_mode == "bounded_sum":
-                mu_i = float(np.minimum(1.0, np.sum(counts / denom_histogram)))
+                bounded_counts = _clip_histogram_counts(counts, self._effective_c_bound)
+                mu_i = float(np.minimum(1.0, np.sum(bounded_counts / denom_histogram)))
             else:
                 # Stratified mean ratio: (1 / K) * sum_c (c_{i,c} / hat_y_c)
                 mu_i = float(np.mean(counts / denom_histogram))
@@ -323,13 +367,18 @@ class FedSwitchStrategy(FedStrategyBase):
         total_weight = sum(unnormalized_weights)
         norm_weights = [w / total_weight for w in unnormalized_weights]
 
-        # Parameter aggregation
+        # Parameter aggregation (accumulate in float64 and preserve original dtypes such as int64 buffers)
         first_ndarrays, _ = parsed_results[0]
-        aggregated_ndarrays = [np.zeros_like(layer, dtype=np.float32) for layer in first_ndarrays]
+        accum_ndarrays = [np.zeros_like(layer, dtype=np.float64) for layer in first_ndarrays]
 
         for (client_ndarrays, _), weight in zip(parsed_results, norm_weights):
-            for agg_layer, client_layer in zip(aggregated_ndarrays, client_ndarrays):
-                agg_layer += client_layer.astype(np.float32) * weight
+            for agg_layer, client_layer in zip(accum_ndarrays, client_ndarrays):
+                agg_layer += np.asarray(client_layer, dtype=np.float64) * weight
+
+        aggregated_ndarrays = [
+            np.rint(agg_layer).astype(g.dtype) if np.issubdtype(g.dtype, np.integer) else agg_layer.astype(g.dtype)
+            for agg_layer, g in zip(accum_ndarrays, first_ndarrays)
+        ]
 
         aggregated_parameters = ndarrays_to_parameters(aggregated_ndarrays)
         self.latest_parameters = aggregated_parameters
