@@ -251,29 +251,39 @@ class FLMetricsRecorder:
         self.best_eval_accuracy: float = 0.0
         self.best_eval_round: int = 0
         self.best_eval_loss: float = float("inf")
+        self.server_eval_enabled: bool = False
 
-        # FedSLD Paper Metrics: BMCTA, BMCTA Loss, and BTA Tracking
+        # Client Distributed Evaluation Metrics: BMCTA, BMCTA Loss, WCTA/WCTL, and BTA Tracking
         self.local_test_enabled: bool = False
         self.mcta_history: Dict[int, float] = {}
         self.wcta_history: Dict[int, float] = {}
         self.mctl_history: Dict[int, float] = {}
+        self.wctl_history: Dict[int, float] = {}
         self.client_eval_records: List[Dict[str, Any]] = []
         self.bmcta: float = 0.0
         self.bmcta_round: int = 0
         self.bmcta_loss: Optional[float] = None
         self.bta: float = 0.0
         self.bta_round: int = 0
+        self.bta_loss: Optional[float] = None
 
         self.parameter_round_records: List[Dict[str, Any]] = []
         self.parameter_client_records: List[Dict[str, Any]] = []
         self.parameter_layer_records: List[Dict[str, Any]] = []
 
-        # Accumulated Confusion Matrix & Classification Evaluation (FedBN / FedBNS)
+        # Client Accumulated Confusion Matrix & Classification Evaluation (FedBN / FedBNS)
         self.eval_classification_history: Dict[int, Dict[str, Any]] = {}
         self.bta_confusion_matrix: Optional[np.ndarray] = None
         self.bta_classification_report: Optional[Dict[str, Any]] = None
         self.final_confusion_matrix: Optional[np.ndarray] = None
         self.final_classification_report: Optional[Dict[str, Any]] = None
+
+        # Server Global Evaluation Confusion Matrix & Classification Evaluation
+        self.global_eval_classification_history: Dict[int, Dict[str, Any]] = {}
+        self.best_global_confusion_matrix: Optional[np.ndarray] = None
+        self.best_global_classification_report: Optional[Dict[str, Any]] = None
+        self.final_global_confusion_matrix: Optional[np.ndarray] = None
+        self.final_global_classification_report: Optional[Dict[str, Any]] = None
 
     def set_model_info(
         self,
@@ -516,8 +526,11 @@ class FLMetricsRecorder:
             "bmcta": round(self.bmcta, 6) if self.bmcta > 0 else None,
             "bmcta_round": self.bmcta_round if self.bmcta > 0 else None,
             "bmcta_loss": round(self.bmcta_loss, 6) if self.bmcta_loss is not None else None,
-            "wcta": round(self.wcta_history.get(server_round, 0.0), 6) if server_round in self.wcta_history else None,
-            "bta": round(self.bta, 6) if self.bta > 0 else None,
+            "wcta": round(self.wcta_history[server_round], 6) if server_round in self.wcta_history else None,
+            "wctl": round(self.wctl_history[server_round], 6) if server_round in self.wctl_history else None,
+            "bta": round(self.bta, 6) if self.bta_round > 0 else None,
+            "bta_round": self.bta_round if self.bta_round > 0 else None,
+            "bta_loss": round(self.bta_loss, 6) if self.bta_loss is not None else None,
             "client_train_time_avg": round(c_avg, 4),
             "client_train_time_min": round(c_min, 4),
             "client_train_time_max": round(c_max, 4),
@@ -538,33 +551,45 @@ class FLMetricsRecorder:
         accuracy: float,
         is_server_eval: bool = False,
     ):
-        """Record evaluation loss and accuracy for a round."""
+        """Record evaluation loss and accuracy, keeping server global eval separate from client BTA."""
         loss_val = float(loss) if loss is not None else None
         acc_val = float(accuracy) if accuracy is not None else None
 
-        self.eval_records[server_round] = {
-            "eval_loss": loss_val,
-            "eval_accuracy": acc_val,
-            "is_server_eval": is_server_eval,
-        }
+        if is_server_eval:
+            self.server_eval_enabled = True
+            self.eval_records[server_round] = {
+                "eval_loss": loss_val,
+                "eval_accuracy": acc_val,
+                "is_server_eval": True,
+            }
 
-        if acc_val is not None:
-            if acc_val > self.best_eval_accuracy:
-                self.best_eval_accuracy = acc_val
-                self.best_eval_round = server_round
-                if loss_val is not None:
-                    self.best_eval_loss = loss_val
-            if self.bta_round == 0 or acc_val > self.bta + 1e-5:
-                self.bta = acc_val
-                self.bta_round = server_round
+            if acc_val is not None and server_round > 0:
+                if self.best_eval_round == 0 or acc_val > self.best_eval_accuracy + 1e-5:
+                    self.best_eval_accuracy = acc_val
+                    self.best_eval_round = server_round
+                    if loss_val is not None:
+                        self.best_eval_loss = loss_val
 
-        # Update existing round record if already present
-        for r in self.round_records:
-            if r["round"] == server_round:
-                r["eval_loss"] = round(loss_val, 6) if loss_val is not None else None
-                r["eval_accuracy"] = round(acc_val, 6) if acc_val is not None else None
-                r["bta"] = round(self.bta, 6) if self.bta > 0 else None
-                break
+            for r in self.round_records:
+                if r["round"] == server_round:
+                    r["eval_loss"] = round(loss_val, 6) if loss_val is not None else None
+                    r["eval_accuracy"] = round(acc_val, 6) if acc_val is not None else None
+                    break
+        else:
+            # Client-side distributed eval must never overwrite server global eval fields.
+            if acc_val is not None and server_round > 0:
+                if self.bta_round == 0 or acc_val > self.bta + 1e-5:
+                    self.bta = acc_val
+                    self.bta_round = server_round
+                    if loss_val is not None:
+                        self.bta_loss = loss_val
+
+            for r in self.round_records:
+                if r["round"] == server_round:
+                    r["bta"] = round(self.bta, 6) if self.bta_round > 0 else None
+                    r["bta_round"] = self.bta_round if self.bta_round > 0 else None
+                    r["bta_loss"] = round(self.bta_loss, 6) if self.bta_loss is not None else None
+                    break
 
     def record_federated_eval_results(
         self,
@@ -572,12 +597,15 @@ class FLMetricsRecorder:
         results: List[Tuple[Any, Any]],
         metrics_aggregated: Dict[str, Any],
         local_test: bool = False,
+        loss_aggregated: Optional[float] = None,
     ):
-        """Record federated client evaluation results, compute MCTA, WCTA, MCTL, and track BMCTA/BTA/BMCTA Loss."""
+        """Record federated client evaluation results, compute MCTA, WCTA, MCTL, WCTL, and track BMCTA/BTA."""
         self.local_test_enabled = bool(local_test)
         client_eval_entries = []
         client_accuracies = []
         client_losses = []
+        total_weight_samples = 0
+        weighted_loss_sum = 0.0
 
         for client_proxy, eval_res in results:
             m = eval_res.metrics or {}
@@ -604,16 +632,25 @@ class FLMetricsRecorder:
             if num_samples > 0:
                 client_accuracies.append(acc)
                 client_losses.append(loss)
+                total_weight_samples += num_samples
+                weighted_loss_sum += loss * num_samples
 
         mcta = float(np.mean(client_accuracies)) if client_accuracies else 0.0
         wcta = float(metrics_aggregated.get("accuracy", 0.0))
         mctl = float(np.mean(client_losses)) if client_losses else 0.0
+        if loss_aggregated is not None:
+            wctl = float(loss_aggregated)
+        elif total_weight_samples > 0:
+            wctl = float(weighted_loss_sum / total_weight_samples)
+        else:
+            wctl = mctl
 
         self.mcta_history[server_round] = mcta
         self.wcta_history[server_round] = wcta
         self.mctl_history[server_round] = mctl
+        self.wctl_history[server_round] = wctl
 
-        if mcta > self.bmcta:
+        if self.bmcta_round == 0 or mcta > self.bmcta + 1e-5:
             self.bmcta = mcta
             self.bmcta_round = server_round
             self.bmcta_loss = mctl
@@ -621,15 +658,20 @@ class FLMetricsRecorder:
         if self.bta_round == 0 or wcta > self.bta + 1e-5:
             self.bta = wcta
             self.bta_round = server_round
+            self.bta_loss = wctl
 
         for r in self.round_records:
             if r["round"] == server_round:
                 r["mcta"] = round(mcta, 6)
                 r["mctl"] = round(mctl, 6)
                 r["bmcta"] = round(self.bmcta, 6)
+                r["bmcta_round"] = self.bmcta_round
                 r["bmcta_loss"] = round(self.bmcta_loss, 6) if self.bmcta_loss is not None else None
                 r["wcta"] = round(wcta, 6)
+                r["wctl"] = round(wctl, 6)
                 r["bta"] = round(self.bta, 6)
+                r["bta_round"] = self.bta_round
+                r["bta_loss"] = round(self.bta_loss, 6) if self.bta_loss is not None else None
                 break
 
     def record_accumulated_confusion_matrix(
@@ -639,7 +681,7 @@ class FLMetricsRecorder:
         is_new_bta: bool = False,
         class_names: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Record server-accumulated confusion matrix and macro/per-class metrics for a round."""
+        """Record client-accumulated confusion matrix and macro/per-class metrics for a round."""
         cm_arr = np.asarray(cm_total, dtype=np.int64).copy()
         num_classes = int(cm_arr.shape[0])
         resolved_names = (
@@ -666,9 +708,15 @@ class FLMetricsRecorder:
 
         for r in self.round_records:
             if r["round"] == server_round:
-                r["eval_precision"] = round(float(report["precision"]), 6)
-                r["eval_recall"] = round(float(report["recall"]), 6)
-                r["eval_f1_score"] = round(float(report["f1_score"]), 6)
+                r["bta_eval_precision"] = round(float(report["precision"]), 6)
+                r["bta_eval_recall"] = round(float(report["recall"]), 6)
+                r["bta_eval_f1_score"] = round(float(report["f1_score"]), 6)
+                if r.get("eval_precision") is None:
+                    r["eval_precision"] = r["bta_eval_precision"]
+                if r.get("eval_recall") is None:
+                    r["eval_recall"] = r["bta_eval_recall"]
+                if r.get("eval_f1_score") is None:
+                    r["eval_f1_score"] = r["bta_eval_f1_score"]
                 break
 
         self.final_confusion_matrix = cm_arr.copy()
@@ -677,6 +725,54 @@ class FLMetricsRecorder:
         if is_new_bta or self.bta_confusion_matrix is None:
             self.bta_confusion_matrix = cm_arr.copy()
             self.bta_classification_report = dict(report)
+
+        return report
+
+    def record_server_eval_confusion_matrix(
+        self,
+        server_round: int,
+        cm_total: np.ndarray,
+        is_new_best_global: bool = False,
+        class_names: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Record server-side global evaluation confusion matrix and macro/per-class metrics."""
+        cm_arr = np.asarray(cm_total, dtype=np.int64).copy()
+        num_classes = int(cm_arr.shape[0])
+        resolved_names = (
+            list(class_names)
+            if class_names is not None and len(class_names) == num_classes
+            else _resolve_medmnist_class_names(self.dataset_name, num_classes)
+        )
+        report = compute_metrics_from_confusion_matrix(cm_arr, class_names=resolved_names)
+        report["round"] = int(server_round)
+
+        self.global_eval_classification_history[int(server_round)] = {
+            "round": int(server_round),
+            "accuracy": float(report["accuracy"]),
+            "precision": float(report["precision"]),
+            "recall": float(report["recall"]),
+            "f1_score": float(report["f1_score"]),
+            "balanced_accuracy": float(report["balanced_accuracy"]),
+            "weighted_precision": float(report["weighted_precision"]),
+            "weighted_recall": float(report["weighted_recall"]),
+            "weighted_f1": float(report["weighted_f1"]),
+            "total_samples": int(report["total_samples"]),
+            "correct_samples": int(report["correct_samples"]),
+        }
+
+        for r in self.round_records:
+            if r["round"] == server_round:
+                r["eval_precision"] = round(float(report["precision"]), 6)
+                r["eval_recall"] = round(float(report["recall"]), 6)
+                r["eval_f1_score"] = round(float(report["f1_score"]), 6)
+                break
+
+        self.final_global_confusion_matrix = cm_arr.copy()
+        self.final_global_classification_report = dict(report)
+
+        if is_new_best_global or self.best_global_confusion_matrix is None:
+            self.best_global_confusion_matrix = cm_arr.copy()
+            self.best_global_classification_report = dict(report)
 
         return report
 
@@ -792,50 +888,89 @@ class FLMetricsRecorder:
         round_times = [r["round_time_seconds"] for r in self.round_records]
         avg_round = float(np.mean(round_times)) if round_times else 0.0
 
-        best_metric = (
-            self.best_eval_accuracy
-            if self.best_eval_accuracy > 0
-            else (
+        has_server_global = self.best_eval_round > 0
+        final_global_acc = (
+            self.round_records[-1].get("eval_accuracy")
+            if self.round_records
+            else None
+        )
+        final_global_loss = (
+            self.round_records[-1].get("eval_loss")
+            if self.round_records
+            else None
+        )
+        final_client_wcta = (
+            self.round_records[-1].get("wcta")
+            if self.round_records
+            else None
+        )
+        final_client_wctl = (
+            self.round_records[-1].get("wctl")
+            if self.round_records
+            else None
+        )
+        final_client_mcta = (
+            self.round_records[-1].get("mcta")
+            if self.round_records
+            else None
+        )
+        final_client_mctl = (
+            self.round_records[-1].get("mctl")
+            if self.round_records
+            else None
+        )
+
+        if has_server_global:
+            best_metric = self.best_eval_accuracy
+            best_round = self.best_eval_round
+        elif self.bta_round > 0:
+            best_metric = self.bta
+            best_round = self.bta_round
+        elif self.bmcta_round > 0:
+            best_metric = self.bmcta
+            best_round = self.bmcta_round
+        else:
+            best_metric = (
                 self.round_records[-1]["train_accuracy_avg"]
                 if self.round_records
                 else 0.0
             )
-        )
+            best_round = len(self.round_records)
 
-        final_eval_loss = (
-            self.round_records[-1].get("eval_loss")
-            if self.round_records and self.round_records[-1].get("eval_loss") is not None
+        best_eval_acc = (
+            self.best_eval_accuracy
+            if has_server_global
             else (
-                self.round_records[-1].get("mctl")
-                if self.round_records and self.round_records[-1].get("mctl") is not None
-                else None
+                self.bta
+                if self.bta_round > 0
+                else (self.bmcta if self.bmcta_round > 0 else None)
+            )
+        )
+        final_eval_acc = (
+            final_global_acc
+            if final_global_acc is not None
+            else (
+                final_client_wcta
+                if final_client_wcta is not None
+                else final_client_mcta
             )
         )
         best_eval_loss = (
             self.best_eval_loss
-            if self.best_eval_loss != float("inf")
+            if (has_server_global and self.best_eval_loss != float("inf"))
             else (
-                self.bmcta_loss
-                if self.bmcta_loss is not None
-                else None
+                self.bta_loss
+                if self.bta_loss is not None
+                else self.bmcta_loss
             )
         )
-        final_eval_acc = (
-            self.round_records[-1].get("eval_accuracy")
-            if self.round_records and self.round_records[-1].get("eval_accuracy") is not None
+        final_eval_loss = (
+            final_global_loss
+            if final_global_loss is not None
             else (
-                self.round_records[-1].get("mcta")
-                if self.round_records and self.round_records[-1].get("mcta") is not None
-                else None
-            )
-        )
-        best_eval_acc = (
-            self.best_eval_accuracy
-            if self.best_eval_accuracy > 0
-            else (
-                self.bmcta
-                if self.bmcta > 0
-                else None
+                final_client_wctl
+                if final_client_wctl is not None
+                else final_client_mctl
             )
         )
 
@@ -854,18 +989,37 @@ class FLMetricsRecorder:
             "total_time_seconds": round(total_time, 2),
             "avg_round_time_seconds": round(avg_round, 2),
             "best_metric": round(best_metric, 4),
-            "best_round": self.best_eval_round,
+            "best_round": best_round,
+            "server_eval_enabled": bool(self.server_eval_enabled),
+            "best_global_accuracy": round(self.best_eval_accuracy, 4) if has_server_global else None,
+            "best_global_accuracy_round": self.best_eval_round if has_server_global else None,
+            "best_global_loss": round(self.best_eval_loss, 4)
+            if (has_server_global and self.best_eval_loss != float("inf"))
+            else None,
+            "final_global_accuracy": round(final_global_acc, 4) if final_global_acc is not None else None,
+            "final_global_loss": round(final_global_loss, 4) if final_global_loss is not None else None,
             "best_eval_accuracy": round(best_eval_acc, 4) if best_eval_acc is not None else None,
             "final_eval_accuracy": round(final_eval_acc, 4) if final_eval_acc is not None else None,
             "best_eval_loss": round(best_eval_loss, 4) if best_eval_loss is not None else None,
             "final_eval_loss": round(final_eval_loss, 4) if final_eval_loss is not None else None,
-            "bmcta": round(self.bmcta, 4) if self.bmcta > 0 else None,
-            "bmcta_round": self.bmcta_round if self.bmcta > 0 else None,
+            "bmcta": round(self.bmcta, 4) if self.bmcta_round > 0 else None,
+            "bmcta_round": self.bmcta_round if self.bmcta_round > 0 else None,
             "bmcta_loss": round(self.bmcta_loss, 4) if self.bmcta_loss is not None else None,
-            "bta": round(self.bta, 4) if self.bta > 0 else None,
-            "bta_round": self.bta_round if self.bta > 0 else None,
+            "bta": round(self.bta, 4) if self.bta_round > 0 else None,
+            "bta_round": self.bta_round if self.bta_round > 0 else None,
+            "bta_loss": round(self.bta_loss, 4) if self.bta_loss is not None else None,
+            "final_client_wcta": round(final_client_wcta, 4) if final_client_wcta is not None else None,
+            "final_client_wctl": round(final_client_wctl, 4) if final_client_wctl is not None else None,
             "local_test_enabled": self.local_test_enabled,
         }
+        if self.best_global_classification_report is not None:
+            summary["best_global_precision"] = round(float(self.best_global_classification_report["precision"]), 6)
+            summary["best_global_recall"] = round(float(self.best_global_classification_report["recall"]), 6)
+            summary["best_global_f1_score"] = round(float(self.best_global_classification_report["f1_score"]), 6)
+        if self.final_global_classification_report is not None:
+            summary["final_global_precision"] = round(float(self.final_global_classification_report["precision"]), 6)
+            summary["final_global_recall"] = round(float(self.final_global_classification_report["recall"]), 6)
+            summary["final_global_f1_score"] = round(float(self.final_global_classification_report["f1_score"]), 6)
         if self.bta_classification_report is not None:
             summary["bta_precision"] = round(float(self.bta_classification_report["precision"]), 6)
             summary["bta_recall"] = round(float(self.bta_classification_report["recall"]), 6)
@@ -963,7 +1117,11 @@ class FLMetricsRecorder:
         has_cls_cols = any(
             ("eval_precision" in r or "eval_recall" in r or "eval_f1_score" in r)
             for r in self.round_records
-        ) or bool(self.eval_classification_history)
+        ) or bool(self.eval_classification_history) or bool(self.global_eval_classification_history)
+        has_bta_cls_cols = any(
+            ("bta_eval_precision" in r or "bta_eval_recall" in r or "bta_eval_f1_score" in r)
+            for r in self.round_records
+        )
         round_columns = [
             "round",
             "round_time_seconds",
@@ -976,6 +1134,8 @@ class FLMetricsRecorder:
         ]
         if has_cls_cols:
             round_columns.extend(["eval_precision", "eval_recall", "eval_f1_score"])
+        if has_bta_cls_cols:
+            round_columns.extend(["bta_eval_precision", "bta_eval_recall", "bta_eval_f1_score"])
         round_columns.extend([
             "mcta",
             "mctl",
@@ -983,7 +1143,10 @@ class FLMetricsRecorder:
             "bmcta_round",
             "bmcta_loss",
             "wcta",
+            "wctl",
             "bta",
+            "bta_round",
+            "bta_loss",
             "client_train_time_avg",
             "client_train_time_min",
             "client_train_time_max",
@@ -1227,15 +1390,16 @@ class FLMetricsRecorder:
             entry_copy["clients"] = c_snapshots
             rounds_history.append(entry_copy)
 
-        # Final accuracy/loss determinations
+        # Final & best accuracy/loss determinations (server global eval strictly separated from client BTA/BMCTA)
+        has_server_global = self.best_eval_round > 0
         final_eval_acc = (
             self.round_records[-1]["eval_accuracy"]
-            if self.round_records and self.round_records[-1]["eval_accuracy"] is not None
+            if self.round_records and self.round_records[-1].get("eval_accuracy") is not None
             else None
         )
         final_eval_loss = (
             self.round_records[-1]["eval_loss"]
-            if self.round_records and self.round_records[-1]["eval_loss"] is not None
+            if self.round_records and self.round_records[-1].get("eval_loss") is not None
             else None
         )
         final_client_test_acc = (
@@ -1248,19 +1412,45 @@ class FLMetricsRecorder:
             if self.round_records and self.round_records[-1].get("mctl") is not None
             else None
         )
+        final_client_wcta = (
+            self.round_records[-1].get("wcta")
+            if self.round_records and self.round_records[-1].get("wcta") is not None
+            else None
+        )
+        final_client_wctl = (
+            self.round_records[-1].get("wctl")
+            if self.round_records and self.round_records[-1].get("wctl") is not None
+            else None
+        )
 
         best_eval_acc_val = (
             round(self.best_eval_accuracy, 4)
-            if self.best_eval_accuracy > 0
-            else (round(self.bmcta, 4) if self.bmcta > 0 else None)
+            if has_server_global
+            else (
+                round(self.bta, 4)
+                if self.bta_round > 0
+                else (round(self.bmcta, 4) if self.bmcta_round > 0 else None)
+            )
         )
         best_eval_loss_val = (
             round(self.best_eval_loss, 4)
-            if self.best_eval_loss != float("inf")
-            else (round(self.bmcta_loss, 4) if self.bmcta_loss is not None else None)
+            if (has_server_global and self.best_eval_loss != float("inf"))
+            else (
+                round(self.bta_loss, 4)
+                if self.bta_loss is not None
+                else (round(self.bmcta_loss, 4) if self.bmcta_loss is not None else None)
+            )
         )
-        final_eval_acc_resolved = final_eval_acc if final_eval_acc is not None else final_client_test_acc
-        final_eval_loss_resolved = final_eval_loss if final_eval_loss is not None else final_client_test_loss
+        final_eval_acc_resolved = (
+            final_eval_acc
+            if final_eval_acc is not None
+            else (final_client_wcta if final_client_wcta is not None else final_client_test_acc)
+        )
+        final_eval_loss_resolved = (
+            final_eval_loss
+            if final_eval_loss is not None
+            else (final_client_wctl if final_client_wctl is not None else final_client_test_loss)
+        )
 
         final_train_acc = (
             self.round_records[-1]["train_accuracy_avg"]
@@ -1312,16 +1502,17 @@ class FLMetricsRecorder:
                 else 0.0,
                 "total_straggler_overhead_seconds": round(total_straggler, 2),
                 "straggler_overhead_percent": straggler_overhead_pct,
+                "server_eval_enabled": bool(self.server_eval_enabled),
                 "final_global_accuracy": final_eval_acc,
                 "best_global_accuracy": round(self.best_eval_accuracy, 4)
-                if self.best_eval_accuracy > 0
+                if has_server_global
                 else None,
                 "best_global_accuracy_round": self.best_eval_round
-                if self.best_eval_accuracy > 0
+                if has_server_global
                 else None,
                 "final_global_loss": final_eval_loss,
                 "best_global_loss": round(self.best_eval_loss, 4)
-                if self.best_eval_loss != float("inf")
+                if (has_server_global and self.best_eval_loss != float("inf"))
                 else None,
                 "final_eval_accuracy": round(final_eval_acc_resolved, 4) if final_eval_acc_resolved is not None else None,
                 "best_eval_accuracy": best_eval_acc_val,
@@ -1329,6 +1520,8 @@ class FLMetricsRecorder:
                 "best_eval_loss": best_eval_loss_val,
                 "final_client_test_accuracy": round(final_client_test_acc, 4) if final_client_test_acc is not None else None,
                 "final_client_test_loss": round(final_client_test_loss, 4) if final_client_test_loss is not None else None,
+                "final_client_wcta": round(final_client_wcta, 4) if final_client_wcta is not None else None,
+                "final_client_wctl": round(final_client_wctl, 4) if final_client_wctl is not None else None,
                 "final_train_loss_avg": final_train_loss,
                 "final_train_accuracy_avg": final_train_acc,
                 "total_communication_kb": round(total_comm_kb, 2),
@@ -1342,11 +1535,12 @@ class FLMetricsRecorder:
                 "checkpoint_file_size_kb": round(self.model_file_size_kb, 2)
                 if self.model_file_size_kb is not None
                 else None,
-                "bmcta": round(self.bmcta, 4) if self.bmcta > 0 else None,
-                "bmcta_round": self.bmcta_round if self.bmcta > 0 else None,
+                "bmcta": round(self.bmcta, 4) if self.bmcta_round > 0 else None,
+                "bmcta_round": self.bmcta_round if self.bmcta_round > 0 else None,
                 "bmcta_loss": round(self.bmcta_loss, 4) if self.bmcta_loss is not None else None,
-                "bta": round(self.bta, 4) if self.bta > 0 else None,
-                "bta_round": self.bta_round if self.bta > 0 else None,
+                "bta": round(self.bta, 4) if self.bta_round > 0 else None,
+                "bta_round": self.bta_round if self.bta_round > 0 else None,
+                "bta_loss": round(self.bta_loss, 4) if self.bta_loss is not None else None,
                 "local_test_enabled": self.local_test_enabled,
             },
             "model_info": {
@@ -1368,17 +1562,19 @@ class FLMetricsRecorder:
             },
             "paper_benchmark_metrics": {
                 "local_test_enabled": self.local_test_enabled,
-                "bmcta": round(self.bmcta, 4) if self.bmcta > 0 else None,
-                "bmcta_round": self.bmcta_round if self.bmcta > 0 else None,
+                "bmcta": round(self.bmcta, 4) if self.bmcta_round > 0 else None,
+                "bmcta_round": self.bmcta_round if self.bmcta_round > 0 else None,
                 "bmcta_loss": round(self.bmcta_loss, 4) if self.bmcta_loss is not None else None,
-                "bta": round(self.bta, 4) if self.bta > 0 else None,
-                "bta_round": self.bta_round if self.bta > 0 else None,
+                "bta": round(self.bta, 4) if self.bta_round > 0 else None,
+                "bta_round": self.bta_round if self.bta_round > 0 else None,
+                "bta_loss": round(self.bta_loss, 4) if self.bta_loss is not None else None,
                 "mcta_trajectory": [
                     {
                         "round": r,
                         "mcta": round(self.mcta_history[r], 4),
                         "mctl": round(self.mctl_history[r], 4) if r in self.mctl_history else None,
                         "wcta": round(self.wcta_history[r], 4),
+                        "wctl": round(self.wctl_history[r], 4) if r in self.wctl_history else None,
                     }
                     for r in sorted(self.mcta_history.keys())
                 ],
@@ -1395,6 +1591,26 @@ class FLMetricsRecorder:
             },
         }
 
+        if self.best_global_classification_report is not None:
+            full_results["summary"]["best_global_precision"] = round(
+                float(self.best_global_classification_report["precision"]), 6
+            )
+            full_results["summary"]["best_global_recall"] = round(
+                float(self.best_global_classification_report["recall"]), 6
+            )
+            full_results["summary"]["best_global_f1_score"] = round(
+                float(self.best_global_classification_report["f1_score"]), 6
+            )
+        if self.final_global_classification_report is not None:
+            full_results["summary"]["final_global_precision"] = round(
+                float(self.final_global_classification_report["precision"]), 6
+            )
+            full_results["summary"]["final_global_recall"] = round(
+                float(self.final_global_classification_report["recall"]), 6
+            )
+            full_results["summary"]["final_global_f1_score"] = round(
+                float(self.final_global_classification_report["f1_score"]), 6
+            )
         if self.bta_classification_report is not None:
             full_results["summary"]["bta_precision"] = round(
                 float(self.bta_classification_report["precision"]), 6
@@ -1416,13 +1632,21 @@ class FLMetricsRecorder:
                 float(self.final_classification_report["f1_score"]), 6
             )
 
-        if self.bta_classification_report is not None or self.final_classification_report is not None:
+        has_client_cls = (
+            self.bta_classification_report is not None
+            or self.final_classification_report is not None
+        )
+        has_global_cls = (
+            self.best_global_classification_report is not None
+            or self.final_global_classification_report is not None
+        )
+        if has_client_cls or has_global_cls:
             bta_cls_round = (
                 int(self.bta_classification_report["round"])
                 if self.bta_classification_report is not None and "round" in self.bta_classification_report
                 else (int(self.bta_round) if self.bta_round > 0 else None)
             )
-            full_results["classification_evaluation"] = {
+            cls_eval_payload: Dict[str, Any] = {
                 "bta_round": bta_cls_round,
                 "bta_report": self.bta_classification_report,
                 "final_report": self.final_classification_report,
@@ -1432,12 +1656,33 @@ class FLMetricsRecorder:
                     for r in sorted(self.eval_classification_history.keys())
                 ],
             }
+            if has_global_cls:
+                global_cls_round = (
+                    int(self.best_global_classification_report["round"])
+                    if self.best_global_classification_report is not None
+                    and "round" in self.best_global_classification_report
+                    else (int(self.best_eval_round) if self.best_eval_round > 0 else None)
+                )
+                cls_eval_payload["global_eval"] = {
+                    "best_round": global_cls_round,
+                    "best_report": self.best_global_classification_report,
+                    "final_report": self.final_global_classification_report,
+                    "per_round_metrics": [
+                        self.global_eval_classification_history[r]
+                        for r in sorted(self.global_eval_classification_history.keys())
+                    ],
+                }
+            full_results["classification_evaluation"] = cls_eval_payload
 
         plot_basenames = [os.path.basename(p) for p in (plot_files or [])]
         if "confusion_matrix.png" in plot_basenames:
             full_results["artifacts"]["confusion_matrix_png"] = "confusion_matrix.png"
         if "per_class_metrics.png" in plot_basenames:
             full_results["artifacts"]["per_class_metrics_png"] = "per_class_metrics.png"
+        if "global_confusion_matrix.png" in plot_basenames:
+            full_results["artifacts"]["global_confusion_matrix_png"] = "global_confusion_matrix.png"
+        if "global_per_class_metrics.png" in plot_basenames:
+            full_results["artifacts"]["global_per_class_metrics_png"] = "global_per_class_metrics.png"
 
         if self.parameter_round_records:
             full_results["parameter_dynamics"] = {
@@ -1504,13 +1749,7 @@ class FLMetricsRecorder:
             client_color_map = {}
 
         if not self.round_records or not self.client_records:
-            if self.bta_confusion_matrix is not None:
-                cm_p = self._plot_confusion_matrix(save_dir)
-                if cm_p:
-                    generated_plots.append(cm_p)
-                pc_p = self._plot_per_class_metrics(save_dir)
-                if pc_p:
-                    generated_plots.append(pc_p)
+            generated_plots.extend(self._emit_classification_plots(save_dir))
             return generated_plots
 
         # -------------------------------------------------------------
@@ -1736,42 +1975,78 @@ class FLMetricsRecorder:
             fig, axes = plt.subplots(1, 3, figsize=(18, 5.5))
             rounds = [r["round"] for r in self.round_records]
 
-            # (A) Loss over Rounds (Train vs Global Eval)
+            # (A) Loss over Rounds (Train vs Server Global Eval vs Client Eval)
             ax = axes[0]
             train_losses = [r["train_loss_avg"] for r in self.round_records]
             ax.plot(rounds, train_losses, "b-o", linewidth=2, label="Client Train Loss (Avg)")
-            eval_losses = [r["eval_loss"] for r in self.round_records]
+            eval_losses = [r.get("eval_loss") for r in self.round_records]
             if any(l is not None for l in eval_losses):
                 valid_r = [r for r, l in zip(rounds, eval_losses) if l is not None]
                 valid_l = [l for l in eval_losses if l is not None]
-                ax.plot(valid_r, valid_l, "r-s", linewidth=2, label="Global Eval Loss")
+                ax.plot(valid_r, valid_l, "r-s", linewidth=2, label="Server Global Eval Loss")
+            wctl_losses = [r.get("wctl") for r in self.round_records]
+            if any(l is not None for l in wctl_losses):
+                valid_r = [r for r, l in zip(rounds, wctl_losses) if l is not None]
+                valid_l = [l for l in wctl_losses if l is not None]
+                ax.plot(valid_r, valid_l, color="#d97706", linestyle="--", marker="d", linewidth=1.6, label="Client Combined Loss (WCTL)")
+            mctl_losses = [r.get("mctl") for r in self.round_records]
+            if any(l is not None for l in mctl_losses):
+                valid_r = [r for r, l in zip(rounds, mctl_losses) if l is not None]
+                valid_l = [l for l in mctl_losses if l is not None]
+                ax.plot(valid_r, valid_l, color="#9333ea", linestyle=":", marker=".", linewidth=1.6, label="Client Mean Loss (MCTL)")
             ax.set_title("Loss over FL Rounds", fontsize=13, fontweight="bold")
             ax.set_xlabel("FL Round", fontsize=11)
             ax.set_ylabel("Loss", fontsize=11)
             ax.grid(True, linestyle="--", alpha=0.6)
-            ax.legend(loc="best", fontsize=10)
+            ax.legend(loc="best", fontsize=9)
 
-            # (B) Accuracy over Rounds (Train vs Global Eval)
+            # (B) Accuracy over Rounds (Train vs Server Global Eval vs Client WCTA/MCTA)
             ax = axes[1]
             train_accs = [r["train_accuracy_avg"] for r in self.round_records]
             ax.plot(rounds, train_accs, "b-o", linewidth=2, label="Client Train Acc (Avg)")
-            eval_accs = [r["eval_accuracy"] for r in self.round_records]
+            eval_accs = [r.get("eval_accuracy") for r in self.round_records]
             if any(a is not None for a in eval_accs):
                 valid_r = [r for r, a in zip(rounds, eval_accs) if a is not None]
                 valid_a = [a for a in eval_accs if a is not None]
-                ax.plot(valid_r, valid_a, "g-^", linewidth=2, label="Global Eval Acc")
-                if self.best_eval_accuracy > 0:
+                ax.plot(valid_r, valid_a, "g-^", linewidth=2, label="Server Global Eval Acc")
+                if self.best_eval_round > 0:
                     ax.axhline(
                         y=self.best_eval_accuracy,
                         color="darkgreen",
                         linestyle=":",
-                        label=f"Best Eval: {self.best_eval_accuracy:.4f}",
+                        label=f"Best Global: {self.best_eval_accuracy:.4f}",
+                    )
+            wcta_accs = [r.get("wcta") for r in self.round_records]
+            if any(a is not None for a in wcta_accs):
+                valid_r = [r for r, a in zip(rounds, wcta_accs) if a is not None]
+                valid_a = [a for a in wcta_accs if a is not None]
+                ax.plot(valid_r, valid_a, color="#0284c7", linestyle="--", marker="s", linewidth=1.6, label="Client Combined Acc (WCTA)")
+                if self.bta_round > 0:
+                    ax.axhline(
+                        y=self.bta,
+                        color="#0369a1",
+                        linestyle="-.",
+                        alpha=0.8,
+                        label=f"BTA: {self.bta:.4f}",
+                    )
+            mcta_accs = [r.get("mcta") for r in self.round_records]
+            if any(a is not None for a in mcta_accs):
+                valid_r = [r for r, a in zip(rounds, mcta_accs) if a is not None]
+                valid_a = [a for a in mcta_accs if a is not None]
+                ax.plot(valid_r, valid_a, color="#9333ea", linestyle=":", marker=".", linewidth=1.6, label="Client Mean Acc (MCTA)")
+                if self.bmcta_round > 0:
+                    ax.axhline(
+                        y=self.bmcta,
+                        color="#7e22ce",
+                        linestyle=":",
+                        alpha=0.8,
+                        label=f"BMCTA: {self.bmcta:.4f}",
                     )
             ax.set_title("Accuracy over FL Rounds", fontsize=13, fontweight="bold")
             ax.set_xlabel("FL Round", fontsize=11)
             ax.set_ylabel("Accuracy", fontsize=11)
             ax.grid(True, linestyle="--", alpha=0.6)
-            ax.legend(loc="best", fontsize=10)
+            ax.legend(loc="best", fontsize=9)
 
             # (C) Client-specific Training Accuracies (Dispersion)
             ax = axes[2]
@@ -2043,11 +2318,11 @@ class FLMetricsRecorder:
             y = draw_sec_header(ax, y, "2. MODEL PERFORMANCE & ACCURACY", c_sec_b)
             r_idx = 0
 
-            # BMCTA and BMCTA Loss (FedSLD Paper & Client Local Test Benchmark)
-            if self.local_test_enabled or self.bmcta > 0:
+            # BMCTA, BMCTA Loss, and BTA (Client Distributed Evaluation)
+            if self.local_test_enabled or self.bmcta_round > 0 or self.bta_round > 0:
                 bmcta_disp = (
                     f"{self.bmcta*100:.2f}% (Round {self.bmcta_round})"
-                    if self.bmcta > 0
+                    if self.bmcta_round > 0
                     else "N/A"
                 )
                 y = draw_entry(ax, y, "BMCTA (Best Mean Client Test Acc)", bmcta_disp, next_bg())
@@ -2057,7 +2332,7 @@ class FLMetricsRecorder:
                     if self.bmcta_loss is not None
                     else "N/A"
                 )
-                y = draw_entry(ax, y, "BMCTA Loss (Best Client Eval Loss)", bmcta_loss_disp, next_bg())
+                y = draw_entry(ax, y, "BMCTA Loss (Mean Client Eval Loss)", bmcta_loss_disp, next_bg())
 
                 final_c_test_acc = (
                     f"{self.round_records[-1]['mcta']*100:.2f}%"
@@ -2069,29 +2344,33 @@ class FLMetricsRecorder:
                     if self.round_records and self.round_records[-1].get("mctl") is not None
                     else "N/A"
                 )
-                y = draw_entry(ax, y, "Final Client Test Accuracy (Avg)", final_c_test_acc, next_bg())
-                y = draw_entry(ax, y, "Final Client Test Loss (Eval Loss Avg)", final_c_test_loss, next_bg())
+                y = draw_entry(ax, y, "Final Client Test Accuracy (MCTA)", final_c_test_acc, next_bg())
+                y = draw_entry(ax, y, "Final Client Test Loss (MCTL)", final_c_test_loss, next_bg())
 
                 bta_disp = (
                     f"{self.bta*100:.2f}% (Round {self.bta_round})"
-                    if self.bta > 0
+                    if self.bta_round > 0
                     else "N/A"
                 )
-                y = draw_entry(ax, y, "BTA (Best Test Accuracy - Peak Client)", bta_disp, next_bg())
+                y = draw_entry(ax, y, "BTA (Best Client Combined Acc - WCTA)", bta_disp, next_bg())
 
-            # Global Server Evaluation
-            fedbn_strats = ("fedbn", "proposed", "fedbns", "fedbn_scaffold", "bn_scaffold", "scaffold_fedbn")
-            is_bn_strat = self.strategy_name.lower() in fedbn_strats
+                bta_loss_disp = (
+                    f"{self.bta_loss:.4f} (Round {self.bta_round})"
+                    if self.bta_loss is not None
+                    else "N/A"
+                )
+                y = draw_entry(ax, y, "BTA Loss (Combined Client Eval Loss)", bta_loss_disp, next_bg())
 
-            if is_bn_strat and self.best_eval_accuracy == 0:
-                best_eval_acc = "Bypassed (Local BN retained on clients)"
-                final_eval_acc = "Bypassed (Client local test evaluated)"
-                best_eval_loss = "Bypassed"
-                final_eval_loss = "Bypassed"
+            # Global Server Evaluation (strictly server-side global test set)
+            if self.best_eval_round == 0:
+                best_eval_acc = "Disabled (--no-server_eval)"
+                final_eval_acc = "Disabled (--no-server_eval)"
+                best_eval_loss = "Disabled"
+                final_eval_loss = "Disabled"
             else:
                 best_eval_acc = (
                     f"{self.best_eval_accuracy*100:.2f}% (Round {self.best_eval_round})"
-                    if self.best_eval_accuracy > 0
+                    if self.best_eval_round > 0
                     else "N/A"
                 )
                 best_eval_loss = (
@@ -2279,25 +2558,84 @@ class FLMetricsRecorder:
             except Exception as e:
                 print(f"[MetricsRecorder] Error plotting parameter dynamics: {e}")
 
-        # Accumulated Confusion Matrix & Per-Class Metrics Plots (FedBN / FedBNS)
-        if self.bta_confusion_matrix is not None:
-            cm_plot_p = self._plot_confusion_matrix(save_dir)
-            if cm_plot_p:
-                generated_plots.append(cm_plot_p)
-            pc_plot_p = self._plot_per_class_metrics(save_dir)
-            if pc_plot_p:
-                generated_plots.append(pc_plot_p)
+        # Accumulated Client BTA & Server Global Confusion Matrix / Per-Class Metrics Plots
+        generated_plots.extend(self._emit_classification_plots(save_dir))
 
         return generated_plots
 
-    def _get_bta_class_names(self, num_classes: int) -> List[str]:
-        """Resolve class names for BTA classification plots."""
+    def _emit_classification_plots(self, save_dir: str) -> List[str]:
+        """Generate confusion matrix and per-class metric charts for client BTA and/or server global eval."""
+        emitted: List[str] = []
+        has_bta = self.bta_confusion_matrix is not None
+        has_global = self.best_global_confusion_matrix is not None
+
+        if has_bta:
+            bta_rnd = (
+                self.bta_classification_report.get("round", self.bta_round)
+                if self.bta_classification_report
+                else self.bta_round
+            )
+            cm_p = self._plot_confusion_matrix(
+                save_dir,
+                cm_override=self.bta_confusion_matrix,
+                report_override=self.bta_classification_report,
+                filename="confusion_matrix.png",
+                title_suffix=f"BTA Round {bta_rnd}",
+            )
+            if cm_p:
+                emitted.append(cm_p)
+            pc_p = self._plot_per_class_metrics(
+                save_dir,
+                cm_override=self.bta_confusion_matrix,
+                report_override=self.bta_classification_report,
+                filename="per_class_metrics.png",
+                title_suffix=f"BTA Round {bta_rnd}",
+            )
+            if pc_p:
+                emitted.append(pc_p)
+
+        if has_global:
+            gl_rnd = (
+                self.best_global_classification_report.get("round", self.best_eval_round)
+                if self.best_global_classification_report
+                else self.best_eval_round
+            )
+            cm_filename = "global_confusion_matrix.png" if has_bta else "confusion_matrix.png"
+            pc_filename = "global_per_class_metrics.png" if has_bta else "per_class_metrics.png"
+            cm_p = self._plot_confusion_matrix(
+                save_dir,
+                cm_override=self.best_global_confusion_matrix,
+                report_override=self.best_global_classification_report,
+                filename=cm_filename,
+                title_suffix=f"Best Global Round {gl_rnd}",
+            )
+            if cm_p:
+                emitted.append(cm_p)
+            pc_p = self._plot_per_class_metrics(
+                save_dir,
+                cm_override=self.best_global_confusion_matrix,
+                report_override=self.best_global_classification_report,
+                filename=pc_filename,
+                title_suffix=f"Best Global Round {gl_rnd}",
+            )
+            if pc_p:
+                emitted.append(pc_p)
+
+        return emitted
+
+    def _get_bta_class_names(
+        self,
+        num_classes: int,
+        report_override: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
+        """Resolve class names for classification plots."""
         if self.dataset_name:
             resolved = _resolve_medmnist_class_names(self.dataset_name, num_classes)
             if resolved and not all(n.startswith("Class ") for n in resolved):
                 return resolved
-        if self.bta_classification_report and self.bta_classification_report.get("class_names"):
-            names = list(self.bta_classification_report["class_names"])
+        target_rep = report_override or self.bta_classification_report or self.best_global_classification_report
+        if target_rep and target_rep.get("class_names"):
+            names = list(target_rep["class_names"])
             if len(names) == num_classes:
                 return names
         return [f"Class {i}" for i in range(num_classes)]
@@ -2307,16 +2645,25 @@ class FLMetricsRecorder:
         s = str(name)
         return s if len(s) <= max_len else (s[: max_len - 3] + "...")
 
-    def _plot_confusion_matrix(self, save_dir: str) -> Optional[str]:
-        """Generate annotated confusion matrix heatmap at the BTA round."""
-        if self.bta_confusion_matrix is None:
+    def _plot_confusion_matrix(
+        self,
+        save_dir: str,
+        cm_override: Optional[np.ndarray] = None,
+        report_override: Optional[Dict[str, Any]] = None,
+        filename: str = "confusion_matrix.png",
+        title_suffix: Optional[str] = None,
+    ) -> Optional[str]:
+        """Generate annotated confusion matrix heatmap."""
+        target_cm = cm_override if cm_override is not None else self.bta_confusion_matrix
+        if target_cm is None:
             return None
         try:
-            cm = np.asarray(self.bta_confusion_matrix, dtype=np.int64)
+            cm = np.asarray(target_cm, dtype=np.int64)
             num_classes = int(cm.shape[0])
-            class_names = [self._short_label(n) for n in self._get_bta_class_names(num_classes)]
-            report = self.bta_classification_report or compute_metrics_from_confusion_matrix(cm)
+            report = report_override or self.bta_classification_report or compute_metrics_from_confusion_matrix(cm)
+            class_names = [self._short_label(n) for n in self._get_bta_class_names(num_classes, report_override=report)]
             bta_rnd = report.get("round", self.bta_round)
+            resolved_suffix = title_suffix or f"BTA Round {bta_rnd}"
 
             row_sums = cm.sum(axis=1, keepdims=True)
             cm_norm = np.divide(
@@ -2353,7 +2700,7 @@ class FLMetricsRecorder:
 
             ds_part = f" | {self.dataset_name.upper()}" if self.dataset_name else ""
             ax.set_title(
-                f"{self.strategy_name.upper()}{ds_part} — Confusion Matrix (BTA Round {bta_rnd})\n"
+                f"{self.strategy_name.upper()}{ds_part} — Confusion Matrix ({resolved_suffix})\n"
                 f"Acc: {report['accuracy']*100:.2f}% | Macro F1: {report['f1_score']:.4f} | N={report['total_samples']:,}",
                 fontsize=12,
                 fontweight="bold",
@@ -2363,7 +2710,7 @@ class FLMetricsRecorder:
             ax.set_ylabel("True Label", fontsize=11, fontweight="bold")
 
             plt.tight_layout()
-            out_p = os.path.join(save_dir, "confusion_matrix.png")
+            out_p = os.path.join(save_dir, filename)
             plt.savefig(out_p, dpi=150, bbox_inches="tight")
             plt.close(fig)
             return out_p
@@ -2371,16 +2718,25 @@ class FLMetricsRecorder:
             print(f"[MetricsRecorder] Error plotting confusion matrix: {e}")
             return None
 
-    def _plot_per_class_metrics(self, save_dir: str) -> Optional[str]:
-        """Generate grouped bar chart of Precision, Recall, and F1-Score per class at BTA round."""
-        if self.bta_confusion_matrix is None:
+    def _plot_per_class_metrics(
+        self,
+        save_dir: str,
+        cm_override: Optional[np.ndarray] = None,
+        report_override: Optional[Dict[str, Any]] = None,
+        filename: str = "per_class_metrics.png",
+        title_suffix: Optional[str] = None,
+    ) -> Optional[str]:
+        """Generate grouped bar chart of Precision, Recall, and F1-Score per class."""
+        target_cm = cm_override if cm_override is not None else self.bta_confusion_matrix
+        if target_cm is None:
             return None
         try:
-            cm = np.asarray(self.bta_confusion_matrix, dtype=np.int64)
+            cm = np.asarray(target_cm, dtype=np.int64)
             num_classes = int(cm.shape[0])
-            class_names = [self._short_label(n) for n in self._get_bta_class_names(num_classes)]
-            report = self.bta_classification_report or compute_metrics_from_confusion_matrix(cm)
+            report = report_override or self.bta_classification_report or compute_metrics_from_confusion_matrix(cm)
+            class_names = [self._short_label(n) for n in self._get_bta_class_names(num_classes, report_override=report)]
             bta_rnd = report.get("round", self.bta_round)
+            resolved_suffix = title_suffix or f"BTA Round {bta_rnd}"
 
             prec = report["precision_class"]
             rec = report["recall_class"]
@@ -2425,7 +2781,7 @@ class FLMetricsRecorder:
             ax.set_xlabel("Class", fontsize=11, fontweight="bold")
             ds_part = f" | {self.dataset_name.upper()}" if self.dataset_name else ""
             ax.set_title(
-                f"{self.strategy_name.upper()}{ds_part} — Per-Class Precision / Recall / F1 (BTA Round {bta_rnd})",
+                f"{self.strategy_name.upper()}{ds_part} — Per-Class Precision / Recall / F1 ({resolved_suffix})",
                 fontsize=12.5,
                 fontweight="bold",
                 pad=12,
@@ -2434,7 +2790,7 @@ class FLMetricsRecorder:
             ax.legend(loc="lower right", frameon=True, fontsize=9)
 
             plt.tight_layout()
-            out_p = os.path.join(save_dir, "per_class_metrics.png")
+            out_p = os.path.join(save_dir, filename)
             plt.savefig(out_p, dpi=150, bbox_inches="tight")
             plt.close(fig)
             return out_p
@@ -2523,7 +2879,12 @@ class FLMetricsRecorder:
             if ds_name and not self.dataset_name:
                 self.dataset_name = str(ds_name).lower().strip()
                 # Refresh generic class names on stored classification reports if applicable
-                for rep in (self.bta_classification_report, self.final_classification_report):
+                for rep in (
+                    self.bta_classification_report,
+                    self.final_classification_report,
+                    self.best_global_classification_report,
+                    self.final_global_classification_report,
+                ):
                     if isinstance(rep, dict) and isinstance(rep.get("per_class"), list):
                         n_cls = len(rep["per_class"])
                         resolved = _resolve_medmnist_class_names(self.dataset_name, n_cls)

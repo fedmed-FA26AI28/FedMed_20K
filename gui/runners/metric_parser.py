@@ -24,8 +24,8 @@ class MetricStreamParser:
             r'|\bHistory\s*\('
             r'|\b(?:losses_distributed|losses_centralized|metrics_distributed|metrics_centralized|app_fit)\b'
             r'|(?:^|\s)round\s+\d+\s*:\s*[-+]?\d+(?:\.\d+)?(?:\s*$|\s*[,)])'
-            r'|^\s*(?:BMCTA|BTA)\s*(?:P\s*/\s*R\s*/\s*F1\s*)?:'
-            r'|\b(?:Best\s+Metric|BMCTA\s+Loss|Best\s+Eval\s+Loss|Final\s+Eval\s+Loss|Final\s+Accuracy|Final\s+Loss|Final\s+Summary|Evaluation\s+Summary|Training\s+Summary|Run\s+finished)\b'
+            r'|^\s*(?:BMCTA|BTA)\s*(?:\(Client\))?\s*(?:P\s*/\s*R\s*/\s*F1\s*)?:'
+            r'|\b(?:Best\s+Metric|Best\s+Global\s+(?:Acc|Loss)|Final\s+Global\s+Acc|Global\s+P\s*/\s*R\s*/\s*F1|BTA\s+Loss|BMCTA\s+Loss|Best\s+Eval\s+Loss|Final\s+Eval\s+Loss|Final\s+Accuracy|Final\s+Loss|Final\s+Summary|Evaluation\s+Summary|Training\s+Summary|Run\s+finished)\b'
             r'|\[SERVER\s+(?:LAUNCH|TERMINATED)\]',
             re.IGNORECASE,
         )

@@ -211,6 +211,7 @@ class FedBNSStrategy(FedStrategyBase):
         early_stop_metric: str = "accuracy",
         metrics_recorder: Optional[FLMetricsRecorder] = None,
         local_test: bool = False,
+        server_eval: bool = False,
         **kwargs,
     ):
         if model is None:
@@ -228,10 +229,12 @@ class FedBNSStrategy(FedStrategyBase):
             metrics_recorder=metrics_recorder,
             model=model,
             local_test=local_test,
+            server_eval=server_eval,
             strategy_name="FedBNS",
             **kwargs,
         )
 
+        self.multi_bn_enabled: bool = bool(server_eval)
         self.num_total_clients = num_total_clients or self.min_fit_clients
         self.bn_mask = get_bn_mask(model)
         self.buffer_mask = get_buffer_mask(model)
@@ -305,15 +308,16 @@ class FedBNSStrategy(FedStrategyBase):
             else:
                 return None, {}
 
-        # Cache latest per-client local BN states on server for Multi-BN checkpointing.
+        # Cache latest per-client local BN states on server only when Multi-BN server_eval is enabled.
         # CRITICAL: FedBNS client payload has 2 * num_layers arrays (y_i + delta_c_i),
         # so always slice arrays[:num_layers] before indexing BN layers.
-        _cache_client_bn_states(
-            results=results,
-            bn_key_indices=self._bn_key_indices,
-            num_layers=len(self._current_global_params),
-            target_store=self._latest_client_bn_states,
-        )
+        if self.multi_bn_enabled:
+            _cache_client_bn_states(
+                results=results,
+                bn_key_indices=self._bn_key_indices,
+                num_layers=len(self._current_global_params),
+                target_store=self._latest_client_bn_states,
+            )
 
         aggregated_model, new_server_c, stats = _fedbn_scaffold_aggregate(
             results=results,
@@ -376,7 +380,8 @@ class FedBNSStrategy(FedStrategyBase):
             parameters=parameters,
         )
         if (
-            self._best_round == server_round
+            self.multi_bn_enabled
+            and self._best_round == server_round
             and (server_round != prev_best_round or not self._best_client_bn_states)
             and self._latest_client_bn_states
         ):
@@ -388,6 +393,8 @@ class FedBNSStrategy(FedStrategyBase):
 
     def get_best_client_bn_states(self) -> Dict[str, Dict[str, torch.Tensor]]:
         """Return deep-cloned client BN states from the best round (fallback to latest)."""
+        if not self.multi_bn_enabled:
+            return {}
         source = (
             self._best_client_bn_states
             if self._best_client_bn_states
@@ -400,6 +407,8 @@ class FedBNSStrategy(FedStrategyBase):
 
     def get_latest_client_bn_states(self) -> Dict[str, Dict[str, torch.Tensor]]:
         """Return deep-cloned client BN states from the most recent fit round."""
+        if not self.multi_bn_enabled:
+            return {}
         return {
             cid: {k: v.detach().cpu().clone() for k, v in bn_sd.items()}
             for cid, bn_sd in self._latest_client_bn_states.items()
@@ -448,14 +457,17 @@ class FedBNSStrategy(FedStrategyBase):
     def evaluate(
         self, server_round: int, parameters: Parameters
     ) -> Optional[Tuple[float, Dict[str, Scalar]]]:
-        """Centralized server evaluation is bypassed in FedBN-based strategies."""
-        return None
+        """Run centralized Multi-BN global evaluation when server_eval is enabled; otherwise disabled."""
+        if not self.multi_bn_enabled or self.evaluate_fn is None:
+            return None
+        return super().evaluate(server_round, parameters)
 
     def get_summary(self) -> Dict[str, Any]:
         """Return a dict summarising the entire FL run."""
         summary = super().get_summary()
         summary["num_bn_layers_local"] = self.num_bn_layers
         summary["num_non_bn_layers_aggregated"] = self.num_non_bn_layers
+        summary["multi_bn_enabled"] = bool(self.multi_bn_enabled)
         summary["server_c_norm"] = float(
             np.sqrt(sum(np.sum(arr ** 2) for arr in self.server_control_variate))
         )

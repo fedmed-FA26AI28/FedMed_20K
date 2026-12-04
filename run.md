@@ -241,7 +241,7 @@ Run client instances on each physical machine pointing to the server address (Re
 | `--lr_mode` | `str` | `fixed` | Learning rate mode: `fixed`, `client_loss`, or `server_decay`. |
 | `--learning_rate` | `float` | `0.01` | Initial base learning rate. |
 | `--local_test` | `bool` | `True` | Track BMCTA and BTA on client-specific local test sets (required for FedBN and FedBNS). |
-| `--server_eval` | `bool` | `False` | Evaluate aggregated model on server global test set each round. |
+| `--server_eval` | `bool` | `False` | Evaluate global model on server test set each round (uses Multi-BN `min_entropy` for FedBN/FedBNS; `--no-server_eval` disables global eval & Multi-BN). |
 | `--proximal_mu` | `float` | `0.01` | FedProx proximal penalty coefficient. |
 | `--fedsld_epsilon` | `float` | `1e-6` | FedSLD smoothing epsilon for batch loss reweighting. |
 | `--fedsld_reduction` | `str` | `mean` | FedSLD batch loss reduction mode (`mean` or `sum`). |
@@ -384,7 +384,7 @@ Simulation outputs are compiled in `results/simulation/<name_or_timestamp>/`:
 | `--learning_rate`, `--lr` | `learning_rate` | `0.01` | Base initial learning rate. |
 | `--lr_mode` | `lr_mode` | `fixed` | LR scheduling mode: `fixed`, `client_loss`, `server_decay`. |
 | `--local_test` | `local_test` | `True` | Partition test set across clients and record BMCTA / BTA. |
-| `--server_eval` | `server_eval` | `False` | Evaluate global test set at server. |
+| `--server_eval` | `server_eval` | `False` | Evaluate global test set at server (uses Multi-BN `min_entropy` for FedBN/FedBNS; disables Multi-BN when false). |
 | `--proximal_mu` | `proximal_mu` | `0.01` | Proximal penalty $\mu$ for FedProx. |
 | `--fedsol_rho` | `fedsol_rho` | `2.0` | FedSOL SAM perturbation radius $\rho$. |
 | `--fedsol_loss_type` | `fedsol_loss_type` | `kl` | FedSOL proximal discrepancy loss metric (`kl` or `l2`). |
@@ -411,7 +411,7 @@ Because `fedbn` and `fedbns` (`proposed`) do not aggregate Batch Normalization (
 - Per-round `eval_precision`, `eval_recall`, and `eval_f1_score` are written to `round_metrics.csv`, BTA and final reports are saved in `fl_results.json` (`classification_evaluation`), and BTA-round `confusion_matrix.png` + `per_class_metrics.png` are generated automatically.
 
 ### 4.2. Single-File Multi-BN Wrapper Packaging & Inference
-- During `fedbn` / `fedbns` training, the server caches each client's local BN parameters (`weight`, `bias`, `running_mean`, `running_var`, `num_batches_tracked`) from `fit()` updates, snapshots them at the BTA (best) round, and saves `best_model.pth` and `final_model.pth` directly as a **single combined Multi-BN Wrapper checkpoint** (`wrapper_type="multi_bn"`: 1 shared backbone + classifier + $K$ lightweight BN state dicts).
+- When `--server_eval` is enabled on `fedbn` / `fedbns`, the server caches each client's local BN parameters (`weight`, `bias`, `running_mean`, `running_var`, `num_batches_tracked`) from `fit()` updates, evaluates global test accuracy per round via Multi-BN `min_entropy` routing (recorded separately from client BTA/BMCTA), snapshots BN states at the best round, and saves `best_model.pth` and `final_model.pth` as a **single combined Multi-BN Wrapper checkpoint** (`wrapper_type="multi_bn"`). When `--no-server_eval` is set, Multi-BN caching, per-round Multi-BN global eval, and Multi-BN checkpoint wrapping are all disabled and plain `state_dict` checkpoints are saved.
 - Individual client checkpoints (`clients/client_*/best_model.pth`) remain standard single-client models and can still be loaded independently for single-client inference.
 - In the **Desktop Dashboard** (`python run_dashboard.py` -> **Inference** tab) or `inference.engine.ModelInferenceEngine`, loading a Multi-BN checkpoint automatically enables **Multi-BN Min Entropy Routing** for both **Single Image Prediction** and **Validation/Test Set Evaluation**:
   - **Min Entropy (`min_entropy`, default)**: Minimum Entropy / Confidence Routing — selects the client BN branch with the lowest Shannon entropy $H(p_k)$ (best suited for rare disease classes under Non-IID splits).

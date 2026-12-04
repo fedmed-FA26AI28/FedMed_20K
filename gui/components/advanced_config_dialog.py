@@ -568,7 +568,7 @@ class AdvancedConfigDialog(ctk.CTkToplevel):
                 "server_eval",
                 "Enable Centralized Server Evaluation",
                 False,
-                "Evaluates aggregated global weights on central test split each round (Auto-disabled for FedBN)",
+                "Evaluates global model on central test split each round (uses Multi-BN min_entropy for FedBN/FedBNS; disables Multi-BN when unchecked)",
             )
             self._add_check_row(
                 body,

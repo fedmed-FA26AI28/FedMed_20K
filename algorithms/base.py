@@ -120,6 +120,7 @@ class FedStrategyBase(FlwrFedAvg):
         metrics_recorder: Optional[FLMetricsRecorder] = None,
         model: Optional[nn.Module] = None,
         local_test: bool = False,
+        server_eval: bool = False,
         strategy_name: str = "FedAvg",
         **kwargs,
     ):
@@ -132,7 +133,9 @@ class FedStrategyBase(FlwrFedAvg):
         self.model = model
         self.recorder = metrics_recorder or FLMetricsRecorder(strategy_name=strategy_name)
         self.local_test = local_test
+        self.server_eval = bool(server_eval)
         self.recorder.local_test_enabled = local_test
+        self.recorder.server_eval_enabled = bool(server_eval)
 
         # Early stopping state
         self.early_stop_patience = early_stop_patience
@@ -461,7 +464,7 @@ class FedStrategyBase(FlwrFedAvg):
     ) -> Optional[Tuple[float, Dict[str, Scalar]]]:
         """Evaluate global model parameters using evaluate_fn and check early stopping."""
         res = super().evaluate(server_round, parameters)
-        if res is not None:
+        if res is not None and server_round > 0:
             loss, metrics = res
             self.check_early_stopping(
                 server_round=server_round,
@@ -590,6 +593,7 @@ class FedStrategyBase(FlwrFedAvg):
                 results=results,
                 metrics_aggregated=metrics_aggregated or {},
                 local_test=self.local_test,
+                loss_aggregated=loss_aggregated,
             )
             comb_acc = metrics_aggregated.get("accuracy", 0.0) if metrics_aggregated else 0.0
             loss_prefix = f"Loss: {float(loss_aggregated):.4f} | " if loss_aggregated is not None else ""
@@ -613,23 +617,13 @@ class FedStrategyBase(FlwrFedAvg):
             else:
                 log(
                     INFO,
-                    "[%s] Round %d Eval | %sGlobal Test Acc: %.2f%% (Best: %.2f%% @ R%d)",
+                    "[%s] Round %d Eval | %sCombined Acc: %.2f%% (BTA: %.2f%% @ R%d)",
                     self.strategy_name,
                     server_round,
                     loss_prefix,
                     float(comb_acc) * 100,
                     self.recorder.bta * 100,
                     self.recorder.bta_round,
-                )
-
-        if loss_aggregated is not None and metrics_aggregated:
-            eval_acc_val = metrics_aggregated.get("accuracy")
-            if eval_acc_val is not None:
-                self.recorder.record_eval_results(
-                    server_round=server_round,
-                    loss=loss_aggregated,
-                    accuracy=float(eval_acc_val),
-                    is_server_eval=False,
                 )
 
         if metrics_aggregated:

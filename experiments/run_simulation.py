@@ -786,16 +786,54 @@ def run_single_experiment(
                 "batch_size": batch_size,
                 "lr_mode": lr_mode,
                 "learning_rate": learning_rate,
-                "final_test_accuracy": float(summary.get("final_global_accuracy") or summary.get("final_eval_accuracy") or summary.get("final_client_test_accuracy") or summary.get("bmcta") or 0.0),
-                "best_test_accuracy": float(summary.get("best_global_accuracy") or summary.get("best_eval_accuracy") or summary.get("bmcta") or 0.0),
-                "best_round": int(summary.get("best_global_accuracy_round") or summary.get("bmcta_round") or 0),
-                "final_test_loss": float(summary.get("final_global_loss") or summary.get("final_eval_loss") or summary.get("final_client_test_loss") or summary.get("bmcta_loss") or 0.0),
-                "best_test_loss": float(summary.get("best_global_loss") or summary.get("best_eval_loss") or summary.get("bmcta_loss") or 0.0),
+                "final_test_accuracy": float(
+                    summary.get("final_global_accuracy")
+                    or summary.get("final_client_wcta")
+                    or summary.get("final_eval_accuracy")
+                    or summary.get("final_client_test_accuracy")
+                    or summary.get("bmcta")
+                    or 0.0
+                ),
+                "best_test_accuracy": float(
+                    summary.get("best_global_accuracy")
+                    or summary.get("bta")
+                    or summary.get("best_eval_accuracy")
+                    or summary.get("bmcta")
+                    or 0.0
+                ),
+                "best_round": int(
+                    summary.get("best_global_accuracy_round")
+                    or summary.get("bta_round")
+                    or summary.get("bmcta_round")
+                    or 0
+                ),
+                "final_test_loss": float(
+                    summary.get("final_global_loss")
+                    or summary.get("final_client_wctl")
+                    or summary.get("final_eval_loss")
+                    or summary.get("final_client_test_loss")
+                    or summary.get("bmcta_loss")
+                    or 0.0
+                ),
+                "best_test_loss": float(
+                    summary.get("best_global_loss")
+                    or summary.get("bta_loss")
+                    or summary.get("best_eval_loss")
+                    or summary.get("bmcta_loss")
+                    or 0.0
+                ),
+                "server_eval": bool(server_eval),
+                "best_global_accuracy": float(summary["best_global_accuracy"]) if summary.get("best_global_accuracy") is not None else None,
+                "best_global_accuracy_round": int(summary["best_global_accuracy_round"]) if summary.get("best_global_accuracy_round") is not None else None,
+                "final_global_accuracy": float(summary["final_global_accuracy"]) if summary.get("final_global_accuracy") is not None else None,
+                "best_global_loss": float(summary["best_global_loss"]) if summary.get("best_global_loss") is not None else None,
+                "final_global_loss": float(summary["final_global_loss"]) if summary.get("final_global_loss") is not None else None,
                 "bmcta": float(summary["bmcta"]) if summary.get("bmcta") is not None else None,
                 "bmcta_round": int(summary["bmcta_round"]) if summary.get("bmcta_round") is not None else None,
                 "bmcta_loss": float(summary["bmcta_loss"]) if summary.get("bmcta_loss") is not None else None,
                 "bta": float(summary["bta"]) if summary.get("bta") is not None else None,
                 "bta_round": int(summary["bta_round"]) if summary.get("bta_round") is not None else None,
+                "bta_loss": float(summary["bta_loss"]) if summary.get("bta_loss") is not None else None,
                 "total_parameters": int(summary["total_parameters"]) if summary.get("total_parameters") is not None else None,
                 "weight_size_kb": float(summary["weight_payload_size_kb"]) if summary.get("weight_payload_size_kb") is not None else None,
                 "checkpoint_file_size_kb": float(summary["checkpoint_file_size_kb"]) if summary.get("checkpoint_file_size_kb") is not None else None,
@@ -810,6 +848,12 @@ def run_single_experiment(
                 "run_dir": str(run_dir),
                 "rounds_history": rounds_history,
             }
+            if summary.get("best_global_precision") is not None:
+                run_metrics["best_global_precision"] = float(summary["best_global_precision"])
+            if summary.get("best_global_recall") is not None:
+                run_metrics["best_global_recall"] = float(summary["best_global_recall"])
+            if summary.get("best_global_f1_score") is not None:
+                run_metrics["best_global_f1_score"] = float(summary["best_global_f1_score"])
             if summary.get("bta_precision") is not None:
                 run_metrics["bta_precision"] = float(summary["bta_precision"])
             if summary.get("bta_recall") is not None:
@@ -817,11 +861,16 @@ def run_single_experiment(
             if summary.get("bta_f1_score") is not None:
                 run_metrics["bta_f1_score"] = float(summary["bta_f1_score"])
             if local_test and run_metrics.get("bmcta") is not None:
+                global_str = (
+                    f"Global: {run_metrics['best_global_accuracy']*100:.2f}% (R{run_metrics.get('best_global_accuracy_round', 0)}) | "
+                    if run_metrics.get("best_global_accuracy") is not None
+                    else ""
+                )
                 bmcta_loss_str = f"BMCTA Loss: {run_metrics['bmcta_loss']:.4f} | " if run_metrics.get("bmcta_loss") is not None else ""
                 bmcta_str = f"BMCTA: {run_metrics['bmcta']*100:.2f}% (R{run_metrics.get('bmcta_round', 0)}) | {bmcta_loss_str}"
                 bta_str = f"BTA: {run_metrics['bta']*100:.2f}% (R{run_metrics.get('bta_round', 0)}) | " if run_metrics.get("bta") is not None else ""
                 print(f"  [Success] Finished {strategy.upper()} ({partition_mode}) [Local Test]: "
-                      f"{bmcta_str}{bta_str}"
+                      f"{global_str}{bmcta_str}{bta_str}"
                       f"Time: {run_metrics['total_time_seconds']:.1f}s")
             else:
                 print(f"  [Success] Finished {strategy.upper()} ({partition_mode}): "
@@ -953,7 +1002,15 @@ def plot_accuracy_curves(df_history: pd.DataFrame, dataset_name: str, partitions
             strat_group = strat_group.sort_values("round")
             color = STRATEGY_COLORS.get(strat.lower(), "#64748b")
             marker = STRATEGY_MARKERS.get(strat.lower(), "o")
-            acc_pct = strat_group["eval_accuracy"] * 100
+            if "eval_accuracy" in strat_group.columns and strat_group["eval_accuracy"].notna().any():
+                acc_series = strat_group["eval_accuracy"]
+            elif "wcta" in strat_group.columns and strat_group["wcta"].notna().any():
+                acc_series = strat_group["wcta"]
+            else:
+                acc_series = strat_group.get("mcta")
+            if acc_series is None or not acc_series.notna().any():
+                continue
+            acc_pct = acc_series * 100
             ax.plot(
                 strat_group["round"], acc_pct, label=strat.upper(),
                 color=color, marker=marker, markersize=4.5, linewidth=1.8, alpha=0.9,
@@ -988,8 +1045,16 @@ def plot_loss_curves(df_history: pd.DataFrame, dataset_name: str, partitions: Li
             strat_group = strat_group.sort_values("round")
             color = STRATEGY_COLORS.get(strat.lower(), "#64748b")
             marker = STRATEGY_MARKERS.get(strat.lower(), "o")
+            if "eval_loss" in strat_group.columns and strat_group["eval_loss"].notna().any():
+                loss_series = strat_group["eval_loss"]
+            elif "wctl" in strat_group.columns and strat_group["wctl"].notna().any():
+                loss_series = strat_group["wctl"]
+            else:
+                loss_series = strat_group.get("mctl")
+            if loss_series is None or not loss_series.notna().any():
+                continue
             ax.plot(
-                strat_group["round"], strat_group["eval_loss"], label=strat.upper(),
+                strat_group["round"], loss_series, label=strat.upper(),
                 color=color, marker=marker, markersize=4.5, linewidth=1.8, alpha=0.9,
             )
 
@@ -1525,9 +1590,12 @@ def main():
                         "partition_mode": p,
                         "strategy": s,
                         "round": rh.get("round", 0),
-                        "eval_accuracy": rh.get("eval_accuracy", 0.0),
-                        "eval_loss": rh.get("eval_loss", 0.0),
+                        "eval_accuracy": rh.get("eval_accuracy"),
+                        "eval_loss": rh.get("eval_loss"),
+                        "wcta": rh.get("wcta"),
+                        "wctl": rh.get("wctl"),
                         "mcta": rh.get("mcta"),
+                        "mctl": rh.get("mctl"),
                         "bmcta": rh.get("bmcta"),
                         "bta": rh.get("bta"),
                         "train_accuracy_avg": rh.get("train_accuracy_avg", 0.0),

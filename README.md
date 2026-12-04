@@ -201,7 +201,7 @@ FedMedAI_Study/
 | [`configs/jetson.yaml`](configs/jetson.yaml) | Hardware profiles & client ID mapping | `pc`, `jetson_orin`, `jetson_nano` (`batch_size`, `num_workers`, `pin_memory`) + `client_registry` (`0..11`) |
 
 - **Learning Rate Modes (`lr_mode`)**: `fixed` (constant LR), `client_loss` (per-client `ReduceLROnPlateau`), or `server_decay` (step decay every `lr_decay_steps` rounds).
-- **Evaluation Modes**: `local_test: true` tracks client-partitioned BTA/BMCTA; `server_eval: true` enables centralized global test evaluation on the server (disabled automatically for local-BN strategies such as `fedbn` / `fedbns`).
+- **Evaluation Modes**: `local_test: true` tracks client-partitioned BTA/BMCTA; `server_eval: true` enables centralized global test evaluation on the server (uses Multi-BN `min_entropy` routing for `fedbn` / `fedbns`, and disabling `server_eval` disables both global eval and Multi-BN wrapping). Global eval accuracy and client BTA/BMCTA are recorded separately.
 
 ---
 

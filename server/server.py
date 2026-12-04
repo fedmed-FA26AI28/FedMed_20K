@@ -25,7 +25,7 @@ import time
 import timeit
 import datetime
 from logging import INFO, WARNING
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Callable, Dict, List, Optional, Tuple, Any
 
 # Ensure stdout and stderr handle unicode characters safely across platforms/encodings
 if hasattr(sys.stdout, "reconfigure"):
@@ -411,6 +411,8 @@ def _get_evaluate_fn(
     recorder: Optional[FLMetricsRecorder] = None,
     model_name: str = "baseline_bn",
     img_size: int = 28,
+    bn_states_getter: Optional[Callable[[], Dict[str, Dict[str, torch.Tensor]]]] = None,
+    require_multi_bn: bool = False,
 ):
     """Return a server-side evaluation function for centralized evaluation on test set."""
     from datasets.medmnist_code import get_medmnist_datasets
@@ -426,9 +428,29 @@ def _get_evaluate_fn(
         parameters_ndarrays: List[np.ndarray],
         config: Dict[str, Scalar],
     ) -> Optional[Tuple[float, Dict[str, Scalar]]]:
-        model = get_model(model_name, num_classes=num_classes, input_size=(resolved_size, resolved_size)).to(device)
-        set_parameters(model, parameters_ndarrays)
-        model.eval()
+        base_model = get_model(model_name, num_classes=num_classes, input_size=(resolved_size, resolved_size)).to(device)
+        set_parameters(base_model, parameters_ndarrays)
+        base_model.eval()
+
+        eval_model: torch.nn.Module = base_model
+        eval_mode_tag = ""
+        if bn_states_getter is not None:
+            bn_states = bn_states_getter() or {}
+            valid_bn = {cid: sd for cid, sd in bn_states.items() if sd}
+            if require_multi_bn and not valid_bn:
+                print(
+                    f"\n[Server] Round {server_round} Global Evaluation skipped "
+                    f"(Multi-BN waiting for client BN states)."
+                )
+                return None
+            if valid_bn:
+                from models.multi_bn import MultiBNWrapper
+
+                eval_model = MultiBNWrapper(
+                    base_model, valid_bn, routing_mode="min_entropy"
+                ).to(device)
+                eval_model.eval()
+                eval_mode_tag = f" [Multi-BN min_entropy, K={len(valid_bn)}]"
 
         criterion = torch.nn.CrossEntropyLoss()
         total_loss = 0.0
@@ -440,7 +462,7 @@ def _get_evaluate_fn(
             for images, labels in test_loader:
                 images = images.to(device)
                 labels = labels.view(-1).long().to(device)
-                outputs = model(images)
+                outputs = eval_model(images)
                 loss = criterion(outputs, labels)
                 total_loss += loss.item() * images.size(0)
                 _, predicted = torch.max(outputs.data, 1)
@@ -460,47 +482,53 @@ def _get_evaluate_fn(
         accuracy = correct / total if total > 0 else 0.0
 
         report = None
-        is_new_bta = False
+        is_new_best_global = False
         if recorder is not None:
-            prev_bta = recorder.bta
-            prev_bta_round = recorder.bta_round
+            prev_best_global = recorder.best_eval_accuracy
+            prev_best_global_round = recorder.best_eval_round
             recorder.record_eval_results(
                 server_round=server_round,
                 loss=avg_loss,
                 accuracy=accuracy,
                 is_server_eval=True,
             )
+            if server_round > 0:
+                is_new_best_global = (
+                    recorder.best_eval_round == server_round
+                    and (prev_best_global_round == 0 or recorder.best_eval_accuracy > prev_best_global + 1e-5)
+                )
             if (
                 server_round > 0
                 and cm.sum() > 0
-                and hasattr(recorder, "record_accumulated_confusion_matrix")
+                and hasattr(recorder, "record_server_eval_confusion_matrix")
             ):
-                is_new_bta = (
-                    recorder.bta_round == server_round
-                    and (prev_bta_round == 0 or recorder.bta > prev_bta + 1e-5)
-                )
-                report = recorder.record_accumulated_confusion_matrix(
+                report = recorder.record_server_eval_confusion_matrix(
                     server_round=server_round,
                     cm_total=cm,
-                    is_new_bta=is_new_bta,
+                    is_new_best_global=is_new_best_global,
                 )
 
         if report is None and cm.sum() > 0:
             report = compute_metrics_from_confusion_matrix(cm)
 
-        bta_tag = " [NEW BTA]" if is_new_bta else ""
+        best_global_str = (
+            f" | Best Global: {recorder.best_eval_accuracy*100:.2f}% @ R{recorder.best_eval_round}"
+            if recorder is not None and recorder.best_eval_round > 0
+            else ""
+        )
+        best_tag = " [NEW BEST GLOBAL]" if is_new_best_global else ""
         cls_line = (
-            f"  Macro Precision: {report['precision']:.4f} | "
+            f"  Global Macro Precision: {report['precision']:.4f} | "
             f"Recall: {report['recall']:.4f} | "
-            f"F1: {report['f1_score']:.4f}{bta_tag}\n"
+            f"F1: {report['f1_score']:.4f}{best_tag}\n"
             if report is not None
             else ""
         )
 
         print(
             f"\n{'='*60}\n"
-            f"  [Server] Round {server_round} Global Evaluation\n"
-            f"  Loss: {avg_loss:.4f} | Accuracy: {accuracy:.4f} ({accuracy*100:.2f}%)\n"
+            f"  [Server] Round {server_round} Global Evaluation{eval_mode_tag}\n"
+            f"  Global Loss: {avg_loss:.4f} | Global Accuracy: {accuracy:.4f} ({accuracy*100:.2f}%){best_global_str}\n"
             f"{cls_line}"
             f"{'='*60}\n"
         )
@@ -1045,7 +1073,14 @@ def main():
     if args.clip_grad_norm is not None:
         print(f"  Grad Clip    : max_norm={args.clip_grad_norm}")
     print(f"  Early Stop   : Patience={args.early_stop_patience} (metric: {args.early_stop_metric})")
+    fedbn_strategies = (
+        "fedbn", "proposed", "fedbns",
+        "fedbn_scaffold", "bn_scaffold", "scaffold_fedbn",
+    )
+    is_fedbn_strat = args.strategy.lower() in fedbn_strategies
     print(f"  Server Eval  : {args.server_eval}")
+    if is_fedbn_strat:
+        print(f"  Multi-BN     : {bool(args.server_eval)}")
     print(f"  Local Test   : {args.local_test}")
     print(f"  Listen       : {args.host}:{args.port}")
     print(f"{'='*60}\n")
@@ -1086,6 +1121,7 @@ def main():
         "initial_parameters": initial_params,
         "metrics_recorder": recorder,
         "local_test": args.local_test,
+        "server_eval": args.server_eval,
         "on_fit_config_fn": _make_on_fit_config_fn(
             strategy_name=args.strategy,
             total_rounds=args.rounds,
@@ -1113,23 +1149,6 @@ def main():
         "early_stop_patience": args.early_stop_patience,
         "early_stop_metric": args.early_stop_metric,
     }
-
-    fedbn_strategies = (
-        "fedbn", "proposed", "fedbns",
-        "fedbn_scaffold", "bn_scaffold", "scaffold_fedbn",
-    )
-
-    if args.server_eval and args.strategy not in fedbn_strategies:
-        strategy_kwargs["evaluate_fn"] = _get_evaluate_fn(
-            dataset_name=args.dataset,
-            num_classes=num_classes,
-            recorder=recorder,
-            model_name=args.model,
-            img_size=args.img_size,
-        )
-    elif args.strategy in fedbn_strategies:
-        print("  [Server] Centralized server evaluation is disabled.\n"
-              "           Model performance is evaluated via distributed client evaluation.")
 
     strat_key = args.strategy.lower()
     if strat_key == "fedprox":
@@ -1176,6 +1195,28 @@ def main():
 
     strategy = get_strategy(args.strategy, **strategy_kwargs)
 
+    if args.server_eval:
+        bn_getter = (
+            strategy.get_latest_client_bn_states
+            if (is_fedbn_strat and hasattr(strategy, "get_latest_client_bn_states"))
+            else None
+        )
+        require_multi_bn = bool(is_fedbn_strat and getattr(strategy, "num_bn_layers", 0) > 0)
+        strategy.evaluate_fn = _get_evaluate_fn(
+            dataset_name=args.dataset,
+            num_classes=num_classes,
+            recorder=recorder,
+            model_name=args.model,
+            img_size=args.img_size,
+            bn_states_getter=bn_getter,
+            require_multi_bn=require_multi_bn,
+        )
+        if is_fedbn_strat:
+            print("  [Server] Centralized server evaluation enabled with Multi-BN (min_entropy routing).")
+    elif is_fedbn_strat:
+        print("  [Server] Centralized server evaluation is disabled (--no-server_eval);\n"
+              "           Multi-BN global eval & checkpoint wrapping are also disabled.")
+
     print(f"[Server] Strategy created: {type(strategy).__name__}")
     print(f"[Server] Waiting for {args.min_clients} clients on {args.host}:{args.port} (Connect target: {server_ipv4}:{args.port})...\n")
 
@@ -1208,12 +1249,30 @@ def main():
     print(f"  Total Time     : {total_time:.1f}s ({total_time/60:.1f}min)")
     print(f"  Avg Round Time : {summary.get('avg_round_time_seconds', 0):.1f}s")
     print(f"  Best Metric    : {summary.get('best_metric', 'N/A')} (Round {summary.get('best_round', 'N/A')})")
+    if summary.get("best_global_accuracy") is not None:
+        print(
+            f"  Best Global Acc: {summary['best_global_accuracy']*100:.2f}% "
+            f"(Round {summary.get('best_global_accuracy_round', 'N/A')})"
+        )
+    if summary.get("best_global_loss") is not None:
+        print(f"  Best Global Loss: {summary['best_global_loss']:.4f}")
+    if summary.get("final_global_accuracy") is not None:
+        print(f"  Final Global Acc: {summary['final_global_accuracy']*100:.2f}%")
+    if summary.get("best_global_f1_score") is not None:
+        print(
+            f"  Global P/R/F1  : "
+            f"Precision={summary.get('best_global_precision', 0.0):.4f} | "
+            f"Recall={summary.get('best_global_recall', 0.0):.4f} | "
+            f"F1={summary.get('best_global_f1_score', 0.0):.4f}"
+        )
     if summary.get("bmcta") is not None:
         print(f"  BMCTA          : {summary['bmcta']*100:.2f}% (Round {summary.get('bmcta_round', 'N/A')})")
     if summary.get("bmcta_loss") is not None:
         print(f"  BMCTA Loss     : {summary['bmcta_loss']:.4f}")
     if summary.get("bta") is not None:
-        print(f"  BTA            : {summary['bta']*100:.2f}% (Round {summary.get('bta_round', 'N/A')})")
+        print(f"  BTA (Client)   : {summary['bta']*100:.2f}% (Round {summary.get('bta_round', 'N/A')})")
+    if summary.get("bta_loss") is not None:
+        print(f"  BTA Loss       : {summary['bta_loss']:.4f}")
     if summary.get("bta_f1_score") is not None:
         print(
             f"  BTA P / R / F1 : "
@@ -1264,6 +1323,7 @@ def main():
         "lr_decay_gamma": args.lr_decay_gamma,
         "server_lr_min": args.server_lr_min,
         "server_eval_enabled": args.server_eval,
+        "multi_bn_enabled": bool(args.server_eval and is_fedbn_strat),
         "server_address": f"{args.host}:{args.port}",
         "early_stop_patience": args.early_stop_patience,
         "early_stop_metric": args.early_stop_metric,
@@ -1282,10 +1342,11 @@ def main():
     # Save model weights checkpoints
     best_pth_size = None
     has_multi_bn_api = hasattr(strategy, "get_best_client_bn_states")
-    best_bn_states = strategy.get_best_client_bn_states() if has_multi_bn_api else {}
+    use_multi_bn = bool(args.server_eval) and has_multi_bn_api
+    best_bn_states = strategy.get_best_client_bn_states() if use_multi_bn else {}
     latest_bn_states = (
         strategy.get_latest_client_bn_states()
-        if hasattr(strategy, "get_latest_client_bn_states")
+        if (use_multi_bn and hasattr(strategy, "get_latest_client_bn_states"))
         else {}
     )
     in_channels = int(getattr(initial_model, "in_channels", 3))
@@ -1295,7 +1356,7 @@ def main():
         best_model = get_model(args.model, num_classes=num_classes, input_size=(args.img_size, args.img_size))
         set_parameters(best_model, parameters_to_ndarrays(best_params))
         best_model_path = os.path.join(save_dir, "best_model.pth")
-        if has_multi_bn_api and best_bn_states and any(best_bn_states.values()):
+        if use_multi_bn and best_bn_states and any(best_bn_states.values()):
             valid_best_bn = {cid: sd for cid, sd in best_bn_states.items() if sd}
             from models.multi_bn import build_multi_bn_checkpoint
             best_ckpt = build_multi_bn_checkpoint(
@@ -1316,7 +1377,12 @@ def main():
                 f"{os.path.basename(best_model_path)} ({best_pth_size:.2f} KB)"
             )
         else:
-            if has_multi_bn_api:
+            if has_multi_bn_api and not args.server_eval:
+                print(
+                    f"  [Notice] Multi-BN disabled (--no-server_eval); "
+                    f"saving plain state_dict for {os.path.basename(best_model_path)}."
+                )
+            elif use_multi_bn:
                 print(
                     f"  [Notice] Model '{args.model}' has no cached BatchNorm states; "
                     f"saving plain state_dict for {os.path.basename(best_model_path)}."
@@ -1332,7 +1398,7 @@ def main():
         has_latest_bn = bool(latest_bn_states and any(latest_bn_states.values()))
         has_best_bn = bool(best_bn_states and any(best_bn_states.values()))
         final_bn_states = latest_bn_states if has_latest_bn else (best_bn_states if has_best_bn else {})
-        if has_multi_bn_api and final_bn_states and any(final_bn_states.values()):
+        if use_multi_bn and final_bn_states and any(final_bn_states.values()):
             valid_final_bn = {cid: sd for cid, sd in final_bn_states.items() if sd}
             from models.multi_bn import build_multi_bn_checkpoint
             final_ckpt = build_multi_bn_checkpoint(
@@ -1353,7 +1419,12 @@ def main():
                 f"{os.path.basename(final_model_path)} ({final_pth_size:.2f} KB)"
             )
         else:
-            if has_multi_bn_api:
+            if has_multi_bn_api and not args.server_eval:
+                print(
+                    f"  [Notice] Multi-BN disabled (--no-server_eval); "
+                    f"saving plain state_dict for {os.path.basename(final_model_path)}."
+                )
+            elif use_multi_bn:
                 print(
                     f"  [Notice] Model '{args.model}' has no cached BatchNorm states; "
                     f"saving plain state_dict for {os.path.basename(final_model_path)}."
