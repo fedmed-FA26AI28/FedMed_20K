@@ -278,7 +278,7 @@ class MultiBNWrapper(nn.Module):
                         bn_dict[k] = src
                     target.copy_(src)
 
-            logits_k = self.model(x)
+            logits_k = self.model(x).float()
             probs_k = torch.softmax(logits_k, dim=1)
             ent_k = -(probs_k * torch.log(probs_k.clamp_min(1e-12))).sum(dim=1)
 

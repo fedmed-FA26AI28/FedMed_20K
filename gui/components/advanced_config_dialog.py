@@ -46,7 +46,9 @@ DEFAULT_SERVER_ADVANCED: Dict[str, Any] = {
     "weight_decay": "0.0001",
     "clip_grad_norm": "",
     # 3. Evaluation & Early Stopping
-    "server_eval": False,
+    "server_eval": True,
+    "server_eval_every": "1",
+    "server_eval_batch_size": "256",
     "local_test": True,
     "early_stop_patience": "0",
     "early_stop_metric": "accuracy",
@@ -567,8 +569,14 @@ class AdvancedConfigDialog(ctk.CTkToplevel):
                 body,
                 "server_eval",
                 "Enable Centralized Server Evaluation",
-                False,
-                "Evaluates global model on central test split each round (uses Multi-BN min_entropy for FedBN/FedBNS; disables Multi-BN when unchecked)",
+                True,
+                "Evaluates global model on central test split every N rounds (final round always evaluated; uses Multi-BN min_entropy for FedBN/FedBNS; disables Multi-BN when unchecked)",
+            )
+            self._add_entry_row(
+                body, "server_eval_every", "Server Eval Every N Rounds:", "1"
+            )
+            self._add_entry_row(
+                body, "server_eval_batch_size", "Server Eval Batch Size:", "256"
             )
             self._add_check_row(
                 body,
@@ -807,10 +815,22 @@ class AdvancedConfigDialog(ctk.CTkToplevel):
                     "fedswitch_c_bound",
                     "server_lr_decay_step",
                     "client_lr_patience",
+                    "server_eval_every",
+                    "server_eval_batch_size",
                     "early_stop_patience",
                     "num_workers",
                 ):
-                    if val != "":
+                    if key in ("server_eval_every", "server_eval_batch_size"):
+                        default_pos = "1" if key == "server_eval_every" else "256"
+                        if val == "":
+                            val = default_pos
+                        else:
+                            try:
+                                if int(val) < 1:
+                                    errors.append(f"{key} must be an integer >= 1")
+                            except ValueError:
+                                errors.append(f"{key} must be a valid integer")
+                    elif val != "":
                         try:
                             int(val)
                         except ValueError:

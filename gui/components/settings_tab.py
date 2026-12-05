@@ -115,7 +115,9 @@ class SettingsTab(ctk.CTkFrame):
             row=1,
             col=0,
             fields_def=[
-                ("server_eval", "Server Centralized Evaluation:", ctk.CTkCheckBox, False),
+                ("server_eval", "Server Centralized Evaluation:", ctk.CTkCheckBox, True),
+                ("server_eval_every", "Server Eval Every N Rounds:", ctk.CTkEntry, "1"),
+                ("server_eval_batch_size", "Server Eval Batch Size:", ctk.CTkEntry, "256"),
                 ("local_test", "Client Local Test Evaluation:", ctk.CTkCheckBox, True),
                 ("augment", "Client Data Augmentation:", ctk.CTkCheckBox, False),
                 ("early_stop_patience", "Early Stopping Patience:", ctk.CTkEntry, "0"),
@@ -280,6 +282,8 @@ class SettingsTab(ctk.CTkFrame):
             "fedswitch_c_bound",
             "server_lr_decay_step",
             "client_lr_patience",
+            "server_eval_every",
+            "server_eval_batch_size",
             "early_stop_patience",
             "num_workers",
         )
@@ -294,11 +298,22 @@ class SettingsTab(ctk.CTkFrame):
                         float(val)
                     except ValueError:
                         errors.append(f"{k} must be a valid float")
-                elif k in int_keys and val != "":
-                    try:
-                        int(val)
-                    except ValueError:
-                        errors.append(f"{k} must be a valid integer")
+                elif k in int_keys:
+                    if k in ("server_eval_every", "server_eval_batch_size"):
+                        default_pos = "1" if k == "server_eval_every" else "256"
+                        if val == "":
+                            val = default_pos
+                        else:
+                            try:
+                                if int(val) < 1:
+                                    errors.append(f"{k} must be an integer >= 1")
+                            except ValueError:
+                                errors.append(f"{k} must be a valid integer")
+                    elif val != "":
+                        try:
+                            int(val)
+                        except ValueError:
+                            errors.append(f"{k} must be a valid integer")
                 new_cfg[k] = val
 
         if errors:

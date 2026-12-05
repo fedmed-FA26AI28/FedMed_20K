@@ -18,6 +18,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -415,16 +416,34 @@ def _get_evaluate_fn(
     require_multi_bn: bool = False,
     server_eval_every: int = 1,
     total_rounds: Optional[int] = None,
+    eval_batch_size: int = 256,
 ):
     """Return a server-side evaluation function for centralized evaluation on test set."""
     from datasets.medmnist_code import get_medmnist_datasets
     from torch.utils.data import DataLoader
 
     eval_every = max(1, int(server_eval_every))
+    resolved_eval_bs = max(1, int(eval_batch_size))
     resolved_size = parse_image_size(img_size)
-    _, _, test_dataset, _ = get_medmnist_datasets(dataset_name, download=True, img_size=resolved_size)
-    test_loader = DataLoader(test_dataset, batch_size=64, shuffle=False, num_workers=0)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_cuda = device.type == "cuda"
+    _, _, test_dataset, _ = get_medmnist_datasets(
+        dataset_name,
+        download=True,
+        img_size=resolved_size,
+        load_train=False,
+        load_val=False,
+    )
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=resolved_eval_bs,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=use_cuda,
+    )
+    base_model = get_model(
+        model_name, num_classes=num_classes, input_size=(resolved_size, resolved_size)
+    ).to(device)
 
     def evaluate(
         server_round: int,
@@ -436,7 +455,6 @@ def _get_evaluate_fn(
             is_final = (total_rounds is not None and server_round >= int(total_rounds))
             if not (is_scheduled or is_final):
                 return None
-        base_model = get_model(model_name, num_classes=num_classes, input_size=(resolved_size, resolved_size)).to(device)
         set_parameters(base_model, parameters_ndarrays)
         base_model.eval()
 
@@ -466,14 +484,20 @@ def _get_evaluate_fn(
         total = 0
         cm = np.zeros((num_classes, num_classes), dtype=np.int64)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             for images, labels in test_loader:
-                images = images.to(device)
-                labels = labels.view(-1).long().to(device)
-                outputs = eval_model(images)
-                loss = criterion(outputs, labels)
+                images = images.to(device, non_blocking=use_cuda)
+                labels = labels.view(-1).long().to(device, non_blocking=use_cuda)
+                with (
+                    torch.amp.autocast("cuda", dtype=torch.float16)
+                    if use_cuda
+                    else contextlib.nullcontext()
+                ):
+                    outputs = eval_model(images)
+                outputs_f32 = outputs.float()
+                loss = criterion(outputs_f32, labels)
                 total_loss += loss.item() * images.size(0)
-                _, predicted = torch.max(outputs.data, 1)
+                _, predicted = torch.max(outputs_f32.data, 1)
                 total += labels.size(0)
                 correct += (predicted == labels).sum().item()
 
@@ -951,6 +975,12 @@ def main():
         help=f"Run server-side centralized evaluation every N rounds (final round always evaluated) (default: {yaml_cfg.get('server_eval_every', 1)})",
     )
     parser.add_argument(
+        "--server_eval_batch_size",
+        type=int,
+        default=yaml_cfg.get("server_eval_batch_size", 256),
+        help=f"Batch size for server-side centralized evaluation DataLoader (default: {yaml_cfg.get('server_eval_batch_size', 256)})",
+    )
+    parser.add_argument(
         "--local_test",
         action=argparse.BooleanOptionalAction,
         default=yaml_cfg.get("local_test", False),
@@ -1054,6 +1084,7 @@ def main():
     num_classes = len(INFO[data_flag]['label'])
     args.img_size = parse_image_size(args.img_size)
     args.server_eval_every = max(1, int(args.server_eval_every or 1))
+    args.server_eval_batch_size = max(1, int(args.server_eval_batch_size or 256))
 
     print(f"\n{'='*60}")
     print(f"  FedMedAI FL Server")
@@ -1093,7 +1124,11 @@ def main():
         "fedbn_scaffold", "bn_scaffold", "scaffold_fedbn",
     )
     is_fedbn_strat = args.strategy.lower() in fedbn_strategies
-    print(f"  Server Eval  : {args.server_eval}" + (f" (every {args.server_eval_every} rounds, final round always)" if args.server_eval and args.server_eval_every > 1 else ""))
+    if args.server_eval:
+        every_part = f"every {args.server_eval_every} rounds, final round always, " if args.server_eval_every > 1 else ""
+        print(f"  Server Eval  : {args.server_eval} ({every_part}batch_size={args.server_eval_batch_size})")
+    else:
+        print(f"  Server Eval  : {args.server_eval}")
     if is_fedbn_strat:
         print(f"  Multi-BN     : {bool(args.server_eval)}")
     print(f"  Local Test   : {args.local_test}")
@@ -1227,6 +1262,7 @@ def main():
             require_multi_bn=require_multi_bn,
             server_eval_every=args.server_eval_every,
             total_rounds=args.rounds,
+            eval_batch_size=args.server_eval_batch_size,
         )
         if is_fedbn_strat:
             print("  [Server] Centralized server evaluation enabled with Multi-BN (min_entropy routing).")
@@ -1349,6 +1385,7 @@ def main():
         "server_lr_min": args.server_lr_min,
         "server_eval_enabled": args.server_eval,
         "server_eval_every": int(args.server_eval_every),
+        "server_eval_batch_size": int(args.server_eval_batch_size),
         "multi_bn_enabled": bool(args.server_eval and is_fedbn_strat),
         "server_address": f"{args.host}:{args.port}",
         "early_stop_patience": args.early_stop_patience,

@@ -387,6 +387,7 @@ def run_single_experiment(
     fedsld_reduction: str = "mean",
     img_size: int = 28,
     server_eval_every: int = 1,
+    server_eval_batch_size: int = 256,
 ) -> Dict[str, Any]:
     """Execute a single FL training run (1 Server + N Clients) as isolated subprocesses."""
     resolved_img_size = parse_image_size(img_size)
@@ -457,6 +458,7 @@ def run_single_experiment(
     else:
         server_cmd.append("--no-server_eval")
     server_cmd.extend(["--server_eval_every", str(max(1, int(server_eval_every)))])
+    server_cmd.extend(["--server_eval_batch_size", str(max(1, int(server_eval_batch_size)))])
     if local_test:
         server_cmd.append("--local_test")
     else:
@@ -1378,6 +1380,7 @@ def main():
     parser.add_argument("--client_cpu_threads", type=int, default=None)
     parser.add_argument("--server_eval", dest="server_eval", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--server_eval_every", type=int, default=None, help="Run server_eval every N rounds (final round always evaluated)")
+    parser.add_argument("--server_eval_batch_size", type=int, default=None, help="Batch size for centralized server evaluation DataLoader")
     parser.add_argument("--local_test", dest="local_test", action=argparse.BooleanOptionalAction, default=None, help="Partition test set across clients and track BMCTA/BTA")
     parser.add_argument(
         "--model",
@@ -1479,6 +1482,10 @@ def main():
         1,
         int(args.server_eval_every if args.server_eval_every is not None else cfg.get("server_eval_every", 1)),
     )
+    server_eval_batch_size = max(
+        1,
+        int(args.server_eval_batch_size if args.server_eval_batch_size is not None else cfg.get("server_eval_batch_size", 256)),
+    )
     local_test = args.local_test if args.local_test is not None else cfg.get("local_test", False)
     device_type = cfg.get("device_type", "pc")
     save_client_metrics = cfg.get("save_client_metrics", True)
@@ -1554,7 +1561,11 @@ def main():
     print(f"  Rounds per Run   : {rounds}")
     print(f"  Local Epochs     : {local_epochs}")
     print(f"  Local Test Eval  : {'Enabled (BMCTA/BTA tracking)' if local_test else 'Disabled (Global Test)'}")
-    print(f"  Server Eval      : {'Enabled' if server_eval else 'Disabled'}" + (f" (every {server_eval_every} rounds)" if server_eval and server_eval_every > 1 else ""))
+    if server_eval:
+        every_part = f"every {server_eval_every} rounds, " if server_eval_every > 1 else ""
+        print(f"  Server Eval      : Enabled ({every_part}batch_size={server_eval_batch_size})")
+    else:
+        print("  Server Eval      : Disabled")
     print(f"  Client Module    : {client_module} ({'Parallel Execution' if client_module == 'client.client' else 'Sequential GPU Lock'})")
     print(f"  Timeout per Run  : {timeout_desc}")
     print(f"  Datasets         : {datasets}")
@@ -1629,6 +1640,7 @@ def main():
                     early_stop_metric=early_stop_metric,
                     server_eval=server_eval,
                     server_eval_every=server_eval_every,
+                    server_eval_batch_size=server_eval_batch_size,
                     local_test=local_test,
                     model=model,
                     seed=seed,

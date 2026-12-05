@@ -6,7 +6,7 @@
 # ------------------------------------------------------------------------------
 # 1. Edit the defaults in configs/simulation.yaml (single source of truth), or override via CLI/env:
 # 2. Pass as positional CLI arguments and/or flags when invoking:
-#      ./test.sh "<strategy1>..." <model> "<dataset1>..." [partitions] [custom_base_name] [--img_size <28|64|128|224>] [--batch_size <N>] [--server_eval_every <N>] [--config <path>]
+#      ./test.sh "<strategy1>..." <model> "<dataset1>..." [partitions] [custom_base_name] [--img_size <28|64|128|224>] [--batch_size <N>] [--server_eval_every <N>] [--server_eval_batch_size <N>] [--config <path>]
 #      e.g.: ./test.sh fedavg baseline organamnist
 #      e.g.: ./test.sh fedavg baseline organamnist dirichlet
 #      e.g.: ./test.sh fedavg baseline organamnist dirichlet_0.3
@@ -41,6 +41,7 @@ CONFIG_FILE_CLI=""
 IMG_SIZE_CLI=""
 BATCH_SIZE_CLI=""
 SERVER_EVAL_EVERY_CLI=""
+SERVER_EVAL_BATCH_SIZE_CLI=""
 POSITIONAL=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -90,6 +91,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --server_eval_every=*|--server-eval-every=*)
             SERVER_EVAL_EVERY_CLI="${1#*=}"
+            shift
+            ;;
+        --server_eval_batch_size|--server-eval-batch-size)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: $1 requires a positive integer." >&2
+                exit 1
+            fi
+            SERVER_EVAL_BATCH_SIZE_CLI="$2"
+            shift 2
+            ;;
+        --server_eval_batch_size=*|--server-eval-batch-size=*)
+            SERVER_EVAL_BATCH_SIZE_CLI="${1#*=}"
             shift
             ;;
         *)
@@ -145,6 +158,7 @@ pairs = {
     "CFG_LOCAL_TEST": as_bool_str(cfg.get("local_test"), "true"),
     "CFG_SERVER_EVAL": as_bool_str(cfg.get("server_eval"), "true"),
     "CFG_SERVER_EVAL_EVERY": str(cfg.get("server_eval_every", 1) or 1),
+    "CFG_SERVER_EVAL_BATCH_SIZE": str(cfg.get("server_eval_batch_size", 256) or 256),
     "CFG_PROXIMAL_MU": str(cfg.get("proximal_mu", "")) if cfg.get("proximal_mu") is not None else "",
 }
 for k, v in pairs.items():
@@ -249,6 +263,7 @@ PROXIMAL_MU="${PROXIMAL_MU:-${CFG_PROXIMAL_MU:-}}"
 LOCAL_TEST="${LOCAL_TEST:-${CFG_LOCAL_TEST:-true}}"
 SERVER_EVAL="${SERVER_EVAL:-${CFG_SERVER_EVAL:-true}}"
 SERVER_EVAL_EVERY="${SERVER_EVAL_EVERY_CLI:-${SERVER_EVAL_EVERY:-${CFG_SERVER_EVAL_EVERY:-1}}}"
+SERVER_EVAL_BATCH_SIZE="${SERVER_EVAL_BATCH_SIZE_CLI:-${SERVER_EVAL_BATCH_SIZE:-${CFG_SERVER_EVAL_BATCH_SIZE:-256}}}"
 
 # List of random seeds for the sequential runs (default: 3 runs per config)
 SEEDS=(42 43 44)
@@ -290,7 +305,7 @@ echo "  Partitions    : ${PARTITIONS[*]} ($TOTAL_PARTITIONS partition(s))"
 echo "  Runs/Config   : $RUNS_PER_CONFIG (Seeds: ${SEEDS[*]})"
 echo "  Total Runs    : $TOTAL_ALL_RUNS total sequential FL experiments"
 echo "  Rounds        : $ROUNDS | Batch Size: $BATCH_SIZE | LR: $LR ($OPTIMIZER, WD: $WEIGHT_DECAY)"
-echo "  Eval Config   : local_test=$LOCAL_TEST | server_eval=$SERVER_EVAL (every $SERVER_EVAL_EVERY rounds)"
+echo "  Eval Config   : local_test=$LOCAL_TEST | server_eval=$SERVER_EVAL (every $SERVER_EVAL_EVERY rounds, eval_bs=$SERVER_EVAL_BATCH_SIZE)"
 echo "  Mode          : $LR_MODE"
 echo "=================================================================="
 
@@ -359,7 +374,7 @@ for d_idx in "${!DATASETS[@]}"; do
                     EXTRA_ARGS+=(--no-local_test)
                 fi
                 if [ "$SERVER_EVAL" = "true" ]; then
-                    EXTRA_ARGS+=(--server_eval --server_eval_every "$SERVER_EVAL_EVERY")
+                    EXTRA_ARGS+=(--server_eval --server_eval_every "$SERVER_EVAL_EVERY" --server_eval_batch_size "$SERVER_EVAL_BATCH_SIZE")
                 else
                     EXTRA_ARGS+=(--no-server_eval)
                 fi

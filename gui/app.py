@@ -673,10 +673,15 @@ class FLOrchestratorDashboard(ctk.CTk):
             cfg(self.kpi_card_2.lbl_val, text="4 Cards Active")
             cfg(self.kpi_card_2.lbl_sub, text="Hyperparams & Scheduling")
 
-            s_eval = self.settings_tab.config.get("server_eval", False) if hasattr(self, "settings_tab") else False
+            s_eval = self.settings_tab.config.get("server_eval", True) if hasattr(self, "settings_tab") else True
+            s_eval_every = (
+                str(self.settings_tab.config.get("server_eval_every", "1")).strip() or "1"
+                if hasattr(self, "settings_tab")
+                else "1"
+            )
             cfg(self.kpi_card_3.lbl_title, text="CENTRALIZED EVAL")
             cfg(self.kpi_card_3.lbl_val, text="Enabled" if s_eval else "Disabled")
-            cfg(self.kpi_card_3.lbl_sub, text="Server-side Test Set")
+            cfg(self.kpi_card_3.lbl_sub, text=f"Every {s_eval_every} Round(s)" if s_eval else "Server-side Test Set")
 
             l_test = self.settings_tab.config.get("local_test", True) if hasattr(self, "settings_tab") else True
             cfg(self.kpi_card_4.lbl_title, text="LOCAL CLIENT TEST")

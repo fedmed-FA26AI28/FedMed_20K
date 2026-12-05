@@ -62,7 +62,9 @@ server_lr_min: 0.00001            # Minimum learning rate lower bound for server
 
 # --- Evaluation & Early Stopping ---
 local_test: true                  # Evaluate on client-specific local test partition (BMCTA / BTA tracking)
-server_eval: false                 # Evaluate on global server test set each round
+server_eval: true                 # Evaluate on global server test set (uses Multi-BN min_entropy for FedBN/FedBNS)
+server_eval_every: 1              # Run server_eval every N rounds (1 = every round; final round always evaluated)
+server_eval_batch_size: 256       # Batch size for centralized server test DataLoader (default: 256)
 early_stop_patience: 0            # Rounds without improvement before stopping (0 = disabled)
 early_stop_metric: accuracy       # Target metric to monitor: 'accuracy' or 'loss'
 

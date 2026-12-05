@@ -100,6 +100,7 @@ clip_grad_norm: null              # Maximum L2 norm for gradient clipping (null 
 # --- Server Evaluation & Metrics Tracking ---
 server_eval: true                 # Centralized evaluation on global test set
 server_eval_every: 1              # Run server_eval every N rounds (1 = every round; final round always evaluated)
+server_eval_batch_size: 256       # Batch size for centralized server test DataLoader (default: 256)
 local_test: true                  # Partition test set across clients and track BMCTA/BTA (FedSLD metric)
 early_stop_patience: 0            # Rounds without improvement before stopping (0 = disabled)
 early_stop_metric: accuracy       # Target metric to monitor: 'accuracy' or 'loss'

@@ -57,6 +57,7 @@ def get_medmnist_datasets(
     crop_padding: Optional[int] = None,
     mmap_mode: str = "r",
     load_val: bool = True,
+    load_train: bool = True,
     img_size: Union[int, str] = 28,
 ):
     """Load and return MedMNIST dataset splits.
@@ -70,6 +71,7 @@ def get_medmnist_datasets(
         crop_padding (int, optional): Padding size for RandomCrop (defaults to max(2, img_size // 14)).
         mmap_mode (str): Memory map mode ('r' for shared OS page cache, None for in-memory copy).
         load_val (bool): Whether to instantiate validation split (set False to conserve memory in clients).
+        load_train (bool): Whether to instantiate training split (set False for evaluation-only callers like server).
         img_size (int | str): Image resolution (28, 64, 128, or 224).
 
     Returns:
@@ -104,20 +106,23 @@ def get_medmnist_datasets(
     val_test_transform = transforms.Compose(val_test_list)
 
     # 2. Training transform: data augmentation (crop + flip) when enabled
-    train_list = []
-    if augment:
-        if random_crop:
-            train_list.append(transforms.RandomCrop(resolved_size, padding=resolved_padding, padding_mode='reflect'))
-        if random_flip:
-            train_list.append(transforms.RandomHorizontalFlip(p=0.5))
-            
-    train_list.append(transforms.ToTensor())
-    if n_channels == 1:
-        train_list.append(transforms.Lambda(_repeat_grayscale_to_rgb))
-    train_list.append(transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]))
-    train_transform = transforms.Compose(train_list)
+    if load_train:
+        train_list = []
+        if augment:
+            if random_crop:
+                train_list.append(transforms.RandomCrop(resolved_size, padding=resolved_padding, padding_mode='reflect'))
+            if random_flip:
+                train_list.append(transforms.RandomHorizontalFlip(p=0.5))
 
-    train_dataset = DataClass(split='train', transform=train_transform, download=download, size=resolved_size, mmap_mode=mmap_mode)
+        train_list.append(transforms.ToTensor())
+        if n_channels == 1:
+            train_list.append(transforms.Lambda(_repeat_grayscale_to_rgb))
+        train_list.append(transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]))
+        train_transform = transforms.Compose(train_list)
+        train_dataset = DataClass(split='train', transform=train_transform, download=download, size=resolved_size, mmap_mode=mmap_mode)
+    else:
+        train_dataset = None
+
     val_dataset = DataClass(split='val', transform=val_test_transform, download=download, size=resolved_size, mmap_mode=mmap_mode) if load_val else None
     test_dataset = DataClass(split='test', transform=val_test_transform, download=download, size=resolved_size, mmap_mode=mmap_mode)
 

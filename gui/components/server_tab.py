@@ -417,6 +417,23 @@ class ServerTab(ctk.CTkFrame):
             except ValueError:
                 pass
 
+    @staticmethod
+    def _append_server_eval_flags(cmd: List[str], adv: Dict[str, Any]) -> None:
+        """Append centralized server evaluation and cadence flags."""
+        cmd.append("--server_eval" if adv.get("server_eval", True) else "--no-server_eval")
+        raw_every = str(adv.get("server_eval_every", "1")).strip()
+        try:
+            eval_every_val = max(1, int(raw_every)) if raw_every else 1
+        except ValueError:
+            eval_every_val = 1
+        cmd.extend(["--server_eval_every", str(eval_every_val)])
+        raw_bs = str(adv.get("server_eval_batch_size", "256")).strip()
+        try:
+            eval_bs_val = max(1, int(raw_bs)) if raw_bs else 256
+        except ValueError:
+            eval_bs_val = 256
+        cmd.extend(["--server_eval_batch_size", str(eval_bs_val)])
+
     def build_simulation_command(self, python_exe: str) -> List[str]:
         """Compile UI fields and advanced overrides into experiments.run_simulation CLI command."""
         ds_val = self.fields["dataset"].get()
@@ -483,7 +500,7 @@ class ServerTab(ctk.CTkFrame):
 
         self._append_opt_eval_common(cmd, adv, opt, include_sim_extras=True)
 
-        cmd.append("--server_eval" if adv.get("server_eval", False) else "--no-server_eval")
+        self._append_server_eval_flags(cmd, adv)
         cmd.append("--local_test" if adv.get("local_test", True) else "--no-local_test")
         if adv.get("augment", False):
             cmd.extend(["--augment", "--random_crop", "--random_flip"])
@@ -577,7 +594,7 @@ class ServerTab(ctk.CTkFrame):
         self._append_opt_eval_common(cmd, adv, self.fields["optimizer"].get(), include_sim_extras=False)
 
         # 5. Evaluation & Early Stopping
-        cmd.append("--server_eval" if adv.get("server_eval", False) else "--no-server_eval")
+        self._append_server_eval_flags(cmd, adv)
         if adv.get("local_test", True):
             cmd.append("--local_test")
         else:
