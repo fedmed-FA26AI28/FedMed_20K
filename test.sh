@@ -251,6 +251,8 @@ TOTAL_PARTITIONS=${#PARTITIONS[@]}
 
 # Training Hyperparameters (CLI flag > environment variable > configs/simulation.yaml):
 IMG_SIZE="${IMG_SIZE_CLI:-${IMG_SIZE:-${CFG_IMG_SIZE:-28}}}"
+IMG_SIZE_NUM="${IMG_SIZE%%[xX×]*}"
+IMG_SIZE_TAG="${IMG_SIZE_NUM}x${IMG_SIZE_NUM}"
 ROUNDS="${ROUNDS:-${CFG_ROUNDS:-80}}"
 BATCH_SIZE="${BATCH_SIZE_CLI:-${BATCH_SIZE:-${CFG_BATCH_SIZE:-256}}}"
 LR="${LR:-${CFG_LR:-0.01}}"
@@ -344,10 +346,10 @@ for d_idx in "${!DATASETS[@]}"; do
                 if [ "$TOTAL_DATASETS" -eq 1 ] && [ "$TOTAL_PARTITIONS" -eq 1 ] && [ "$TOTAL_STRATEGIES" -eq 1 ]; then
                     BASE_NAME="$CUSTOM_BASE_NAME"
                 else
-                    BASE_NAME="${CUSTOM_BASE_NAME}_${CURRENT_DATASET}_${CURRENT_PARTITION}_${CURRENT_STRATEGY}_${MODEL}"
+                    BASE_NAME="${CUSTOM_BASE_NAME}_${CURRENT_DATASET}_${IMG_SIZE_TAG}_${CURRENT_PARTITION}_${CURRENT_STRATEGY}_${MODEL}"
                 fi
             else
-                BASE_NAME="${CURRENT_DATASET}_${CURRENT_PARTITION}_${CURRENT_STRATEGY}_${MODEL}"
+                BASE_NAME="${CURRENT_DATASET}_${IMG_SIZE_TAG}_${CURRENT_PARTITION}_${CURRENT_STRATEGY}_${MODEL}"
             fi
 
             echo ""
