@@ -83,7 +83,7 @@ class SCAFFOLDStrategy(FedStrategyBase):
         initial_ndarrays = get_parameters(model)
         self.num_layers = len(initial_ndarrays)
         self.server_control_variate: List[np.ndarray] = [
-            np.zeros_like(arr, dtype=np.float64) for arr in initial_ndarrays
+            np.zeros_like(arr, dtype=np.float32) for arr in initial_ndarrays
         ]
         self._current_global_params: Optional[List[np.ndarray]] = None
 
@@ -104,11 +104,12 @@ class SCAFFOLDStrategy(FedStrategyBase):
         # Ensure server control variate matches parameter shapes
         if len(self.server_control_variate) != self.num_layers:
             self.server_control_variate = [
-                np.zeros_like(p, dtype=np.float64) for p in model_ndarrays
+                np.zeros_like(p, dtype=np.float32) for p in model_ndarrays
             ]
 
         # Concatenate model parameters x and server control variates c (2M ndarrays total)
-        combined_ndarrays = model_ndarrays + self.server_control_variate
+        server_c_send = [np.asarray(a, dtype=np.float32) for a in self.server_control_variate]
+        combined_ndarrays = model_ndarrays + server_c_send
         combined_parameters = ndarrays_to_parameters(combined_ndarrays)
 
         return super(FedStrategyBase, self).configure_fit(
@@ -144,7 +145,7 @@ class SCAFFOLDStrategy(FedStrategyBase):
             else:
                 # Fallback if client only returned model parameters
                 y_i = arrays
-                delta_c_i = [np.zeros_like(a, dtype=np.float64) for a in arrays]
+                delta_c_i = [np.zeros_like(a, dtype=np.float32) for a in arrays]
 
             client_models.append(y_i)
             client_delta_cs.append(delta_c_i)
@@ -164,15 +165,18 @@ class SCAFFOLDStrategy(FedStrategyBase):
 
         # 2. Update server control variate c_new = c + (1 / N) * sum(delta_c_i)
         n_clients = max(self.num_total_clients, len(results))
-        for delta_c_i in client_delta_cs:
-            for l_idx in range(self.num_layers):
-                self.server_control_variate[l_idx] = self.server_control_variate[l_idx] + (
-                    1.0 / n_clients
-                ) * np.asarray(delta_c_i[l_idx], dtype=np.float64)
+        for l_idx in range(self.num_layers):
+            acc = np.asarray(self.server_control_variate[l_idx], dtype=np.float64)
+            sum_delta = sum(
+                np.asarray(delta_c_i[l_idx], dtype=np.float64)
+                for delta_c_i in client_delta_cs
+            )
+            acc = acc + (1.0 / n_clients) * sum_delta
+            self.server_control_variate[l_idx] = acc.astype(np.float32)
 
         # Compute norm of server control variates for telemetry
         c_norm = float(
-            np.sqrt(sum(np.sum(arr ** 2) for arr in self.server_control_variate))
+            np.sqrt(sum(np.sum(arr.astype(np.float64) ** 2) for arr in self.server_control_variate))
         )
 
         parameters_aggregated = ndarrays_to_parameters(final_model)
@@ -209,7 +213,7 @@ class SCAFFOLDStrategy(FedStrategyBase):
         """Return a dict summarising the entire FL run."""
         summary = super().get_summary()
         summary["server_c_norm"] = float(
-            np.sqrt(sum(np.sum(arr ** 2) for arr in self.server_control_variate))
+            np.sqrt(sum(np.sum(arr.astype(np.float64) ** 2) for arr in self.server_control_variate))
         )
         return summary
 
@@ -220,6 +224,6 @@ class SCAFFOLDStrategy(FedStrategyBase):
         if extra_metadata is None:
             extra_metadata = {}
         extra_metadata["server_c_norm"] = float(
-            np.sqrt(sum(np.sum(arr ** 2) for arr in self.server_control_variate))
+            np.sqrt(sum(np.sum(arr.astype(np.float64) ** 2) for arr in self.server_control_variate))
         )
         return super().save_artifacts(save_dir=save_dir, extra_metadata=extra_metadata)

@@ -18,6 +18,7 @@ Captures, processes, and exports:
 
 import os
 import json
+import math
 import time
 import datetime
 from typing import Dict, List, Optional, Tuple, Any
@@ -203,6 +204,53 @@ def compute_metrics_from_confusion_matrix(
     }
 
 
+def compute_convergence_round(
+    round_acc_pairs: List[Tuple[int, float]],
+    delta: float = 0.01,
+    window: int = 3,
+) -> Optional[int]:
+    """Return earliest round r* achieving >= (best_acc - delta) for W consecutive evaluated rounds.
+
+    Falls back to the earliest trailing suffix staying >= (best_acc - delta) through the end
+    of training when the peak occurs near the final round, or the earliest round reaching the
+    threshold if a single mid-run spike dropped afterward.
+    """
+    dedup: Dict[int, float] = {}
+    for raw_r, raw_a in round_acc_pairs or []:
+        if raw_r is None or raw_a is None:
+            continue
+        try:
+            r_int = int(raw_r)
+            a_flt = float(raw_a)
+        except (TypeError, ValueError):
+            continue
+        if r_int > 0 and math.isfinite(a_flt):
+            dedup[r_int] = a_flt
+
+    if not dedup:
+        return None
+
+    seq = sorted(dedup.items(), key=lambda x: x[0])
+    best_acc = max(a for _, a in seq)
+    threshold = best_acc - float(delta) - 1e-12
+    w = max(1, int(window))
+
+    if len(seq) >= w:
+        for i in range(len(seq) - w + 1):
+            if all(seq[j][1] >= threshold for j in range(i, i + w)):
+                return int(seq[i][0])
+
+    # Trailing-suffix fallback when peak occurs near the final round
+    for i in range(len(seq)):
+        if all(seq[j][1] >= threshold for j in range(i, len(seq))):
+            return int(seq[i][0])
+
+    for r_int, a_flt in seq:
+        if a_flt >= threshold:
+            return int(r_int)
+    return None
+
+
 class FLMetricsRecorder:
     """Central metrics collector and report generator for FedMedAI FL runs."""
 
@@ -378,7 +426,11 @@ class FLMetricsRecorder:
             local_epochs = int(m.get("local_epochs") or m.get("epochs_run") or 1)
             learning_rate = float(m.get("learning_rate", 0.001))
 
-            training_time = float(m.get("training_time", round_duration))
+            training_time = float(
+                m.get("training_time")
+                if m.get("training_time") is not None
+                else m.get("round_time", round_duration)
+            )
             epoch_time_avg = float(
                 m.get("epoch_time_avg", training_time / max(1, local_epochs))
             )
@@ -882,6 +934,43 @@ class FLMetricsRecorder:
     # Summary Helper
     # ───────────────────────────────────────────────────────────
 
+    def _compute_convergence_rounds(
+        self, delta: float = 0.01, window: int = 3
+    ) -> Dict[str, Optional[int]]:
+        """Compute standardized convergence rounds for BTA (WCTA), BMCTA (MCTA), and Global Eval."""
+        bta_conv = compute_convergence_round(
+            list(self.wcta_history.items()), delta=delta, window=window
+        )
+        bmcta_conv = compute_convergence_round(
+            list(self.mcta_history.items()), delta=delta, window=window
+        )
+        global_pairs = [
+            (int(r), float(rec["eval_accuracy"]))
+            for r, rec in sorted(self.eval_records.items())
+            if int(r) > 0 and rec.get("eval_accuracy") is not None
+        ]
+        global_conv = compute_convergence_round(
+            global_pairs, delta=delta, window=window
+        )
+        return {
+            "bta_conv_round": bta_conv,
+            "bmcta_conv_round": bmcta_conv,
+            "global_conv_round": global_conv,
+        }
+
+    def _latest_server_eval_metrics(self) -> Tuple[Optional[float], Optional[float]]:
+        """Return (eval_accuracy, eval_loss) from the most recent evaluated round > 0."""
+        for r in sorted(self.eval_records.keys(), reverse=True):
+            if int(r) <= 0:
+                continue
+            rec = self.eval_records[r]
+            if rec.get("eval_accuracy") is not None or rec.get("eval_loss") is not None:
+                return rec.get("eval_accuracy"), rec.get("eval_loss")
+        if self.round_records:
+            last = self.round_records[-1]
+            return last.get("eval_accuracy"), last.get("eval_loss")
+        return None, None
+
     def get_summary(self) -> Dict[str, Any]:
         """Return executive summary metrics for terminal and strategy returns."""
         total_time = time.time() - self.fl_start_time
@@ -889,16 +978,7 @@ class FLMetricsRecorder:
         avg_round = float(np.mean(round_times)) if round_times else 0.0
 
         has_server_global = self.best_eval_round > 0
-        final_global_acc = (
-            self.round_records[-1].get("eval_accuracy")
-            if self.round_records
-            else None
-        )
-        final_global_loss = (
-            self.round_records[-1].get("eval_loss")
-            if self.round_records
-            else None
-        )
+        final_global_acc, final_global_loss = self._latest_server_eval_metrics()
         final_client_wcta = (
             self.round_records[-1].get("wcta")
             if self.round_records
@@ -974,6 +1054,8 @@ class FLMetricsRecorder:
             )
         )
 
+        conv_rounds = self._compute_convergence_rounds(delta=0.01, window=3)
+
         summary = {
             "strategy": self.strategy_name,
             "model_name": self.model_name,
@@ -993,6 +1075,7 @@ class FLMetricsRecorder:
             "server_eval_enabled": bool(self.server_eval_enabled),
             "best_global_accuracy": round(self.best_eval_accuracy, 4) if has_server_global else None,
             "best_global_accuracy_round": self.best_eval_round if has_server_global else None,
+            "global_conv_round": conv_rounds["global_conv_round"] if has_server_global else None,
             "best_global_loss": round(self.best_eval_loss, 4)
             if (has_server_global and self.best_eval_loss != float("inf"))
             else None,
@@ -1004,13 +1087,17 @@ class FLMetricsRecorder:
             "final_eval_loss": round(final_eval_loss, 4) if final_eval_loss is not None else None,
             "bmcta": round(self.bmcta, 4) if self.bmcta_round > 0 else None,
             "bmcta_round": self.bmcta_round if self.bmcta_round > 0 else None,
+            "bmcta_conv_round": conv_rounds["bmcta_conv_round"] if self.bmcta_round > 0 else None,
             "bmcta_loss": round(self.bmcta_loss, 4) if self.bmcta_loss is not None else None,
             "bta": round(self.bta, 4) if self.bta_round > 0 else None,
             "bta_round": self.bta_round if self.bta_round > 0 else None,
+            "bta_conv_round": conv_rounds["bta_conv_round"] if self.bta_round > 0 else None,
             "bta_loss": round(self.bta_loss, 4) if self.bta_loss is not None else None,
             "final_client_wcta": round(final_client_wcta, 4) if final_client_wcta is not None else None,
             "final_client_wctl": round(final_client_wctl, 4) if final_client_wctl is not None else None,
             "local_test_enabled": self.local_test_enabled,
+            "convergence_delta": 0.01,
+            "convergence_window": 3,
         }
         if self.best_global_classification_report is not None:
             summary["best_global_precision"] = round(float(self.best_global_classification_report["precision"]), 6)
@@ -1392,16 +1479,8 @@ class FLMetricsRecorder:
 
         # Final & best accuracy/loss determinations (server global eval strictly separated from client BTA/BMCTA)
         has_server_global = self.best_eval_round > 0
-        final_eval_acc = (
-            self.round_records[-1]["eval_accuracy"]
-            if self.round_records and self.round_records[-1].get("eval_accuracy") is not None
-            else None
-        )
-        final_eval_loss = (
-            self.round_records[-1]["eval_loss"]
-            if self.round_records and self.round_records[-1].get("eval_loss") is not None
-            else None
-        )
+        final_eval_acc, final_eval_loss = self._latest_server_eval_metrics()
+        conv_rounds = self._compute_convergence_rounds(delta=0.01, window=3)
         final_client_test_acc = (
             self.round_records[-1].get("mcta")
             if self.round_records and self.round_records[-1].get("mcta") is not None
@@ -1510,6 +1589,9 @@ class FLMetricsRecorder:
                 "best_global_accuracy_round": self.best_eval_round
                 if has_server_global
                 else None,
+                "global_conv_round": conv_rounds["global_conv_round"]
+                if has_server_global
+                else None,
                 "final_global_loss": final_eval_loss,
                 "best_global_loss": round(self.best_eval_loss, 4)
                 if (has_server_global and self.best_eval_loss != float("inf"))
@@ -1537,11 +1619,15 @@ class FLMetricsRecorder:
                 else None,
                 "bmcta": round(self.bmcta, 4) if self.bmcta_round > 0 else None,
                 "bmcta_round": self.bmcta_round if self.bmcta_round > 0 else None,
+                "bmcta_conv_round": conv_rounds["bmcta_conv_round"] if self.bmcta_round > 0 else None,
                 "bmcta_loss": round(self.bmcta_loss, 4) if self.bmcta_loss is not None else None,
                 "bta": round(self.bta, 4) if self.bta_round > 0 else None,
                 "bta_round": self.bta_round if self.bta_round > 0 else None,
+                "bta_conv_round": conv_rounds["bta_conv_round"] if self.bta_round > 0 else None,
                 "bta_loss": round(self.bta_loss, 4) if self.bta_loss is not None else None,
                 "local_test_enabled": self.local_test_enabled,
+                "convergence_delta": 0.01,
+                "convergence_window": 3,
             },
             "model_info": {
                 "model_name": self.model_name,
@@ -1564,10 +1650,14 @@ class FLMetricsRecorder:
                 "local_test_enabled": self.local_test_enabled,
                 "bmcta": round(self.bmcta, 4) if self.bmcta_round > 0 else None,
                 "bmcta_round": self.bmcta_round if self.bmcta_round > 0 else None,
+                "bmcta_conv_round": conv_rounds["bmcta_conv_round"] if self.bmcta_round > 0 else None,
                 "bmcta_loss": round(self.bmcta_loss, 4) if self.bmcta_loss is not None else None,
                 "bta": round(self.bta, 4) if self.bta_round > 0 else None,
                 "bta_round": self.bta_round if self.bta_round > 0 else None,
+                "bta_conv_round": conv_rounds["bta_conv_round"] if self.bta_round > 0 else None,
                 "bta_loss": round(self.bta_loss, 4) if self.bta_loss is not None else None,
+                "convergence_delta": 0.01,
+                "convergence_window": 3,
                 "mcta_trajectory": [
                     {
                         "round": r,
@@ -2218,10 +2308,18 @@ class FLMetricsRecorder:
 
             # Section 2: Model Performance & Classification Metrics
             sec2_rows: List[Tuple[str, str]] = []
+            conv_rounds_card = self._compute_convergence_rounds(delta=0.01, window=3)
+
+            def _fmt_conv_best(conv_r: Optional[int], best_r: int) -> str:
+                if best_r <= 0:
+                    return "N/A"
+                if conv_r is not None:
+                    return f"Conv R{conv_r} / Best R{best_r}"
+                return f"Round {best_r}"
 
             if self.local_test_enabled or self.bmcta_round > 0 or self.bta_round > 0:
                 bmcta_disp = (
-                    f"{self.bmcta*100:.2f}% (Round {self.bmcta_round})"
+                    f"{self.bmcta*100:.2f}% ({_fmt_conv_best(conv_rounds_card['bmcta_conv_round'], self.bmcta_round)})"
                     if self.bmcta_round > 0
                     else "N/A"
                 )
@@ -2248,7 +2346,7 @@ class FLMetricsRecorder:
                 sec2_rows.append(("Final Client Test Loss (MCTL)", final_c_test_loss))
 
                 bta_disp = (
-                    f"{self.bta*100:.2f}% (Round {self.bta_round})"
+                    f"{self.bta*100:.2f}% ({_fmt_conv_best(conv_rounds_card['bta_conv_round'], self.bta_round)})"
                     if self.bta_round > 0
                     else "N/A"
                 )
@@ -2285,7 +2383,7 @@ class FLMetricsRecorder:
                 final_eval_loss = "Disabled"
             else:
                 best_eval_acc = (
-                    f"{self.best_eval_accuracy*100:.2f}% (Round {self.best_eval_round})"
+                    f"{self.best_eval_accuracy*100:.2f}% ({_fmt_conv_best(conv_rounds_card['global_conv_round'], self.best_eval_round)})"
                     if self.best_eval_round > 0
                     else "N/A"
                 )
@@ -2294,14 +2392,15 @@ class FLMetricsRecorder:
                     if self.best_eval_loss != float("inf")
                     else "N/A"
                 )
+                latest_g_acc, latest_g_loss = self._latest_server_eval_metrics()
                 final_eval_acc = (
-                    f"{self.round_records[-1]['eval_accuracy']*100:.2f}%"
-                    if self.round_records and self.round_records[-1].get("eval_accuracy") is not None
+                    f"{latest_g_acc*100:.2f}%"
+                    if latest_g_acc is not None
                     else "N/A"
                 )
                 final_eval_loss = (
-                    f"{self.round_records[-1]['eval_loss']:.4f}"
-                    if self.round_records and self.round_records[-1].get("eval_loss") is not None
+                    f"{latest_g_loss:.4f}"
+                    if latest_g_loss is not None
                     else "N/A"
                 )
 
@@ -2560,6 +2659,7 @@ class FLMetricsRecorder:
                 cm_override=self.bta_confusion_matrix,
                 report_override=self.bta_classification_report,
                 filename="confusion_matrix.png",
+                title_label="Clients Confusion Matrix",
             )
             if cm_p:
                 emitted.append(cm_p)
@@ -2586,6 +2686,7 @@ class FLMetricsRecorder:
                 cm_override=self.best_global_confusion_matrix,
                 report_override=self.best_global_classification_report,
                 filename=cm_filename,
+                title_label="Global Confusion Matrix",
             )
             if cm_p:
                 emitted.append(cm_p)
@@ -2630,6 +2731,7 @@ class FLMetricsRecorder:
         report_override: Optional[Dict[str, Any]] = None,
         filename: str = "confusion_matrix.png",
         title_suffix: Optional[str] = None,
+        title_label: str = "Confusion Matrix",
     ) -> Optional[str]:
         """Generate annotated confusion matrix heatmap."""
         target_cm = cm_override if cm_override is not None else self.bta_confusion_matrix
@@ -2685,7 +2787,7 @@ class FLMetricsRecorder:
                     )
 
             ds_part = f" | {self.dataset_name.upper()}" if self.dataset_name else ""
-            title_str = f"{self.strategy_name.upper()}{ds_part} — Confusion Matrix"
+            title_str = f"{self.strategy_name.upper()}{ds_part} — {title_label}"
             if title_suffix:
                 title_str = f"{title_str} ({title_suffix})"
             ax.set_title(

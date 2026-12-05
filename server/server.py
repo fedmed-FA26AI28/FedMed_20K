@@ -413,11 +413,14 @@ def _get_evaluate_fn(
     img_size: int = 28,
     bn_states_getter: Optional[Callable[[], Dict[str, Dict[str, torch.Tensor]]]] = None,
     require_multi_bn: bool = False,
+    server_eval_every: int = 1,
+    total_rounds: Optional[int] = None,
 ):
     """Return a server-side evaluation function for centralized evaluation on test set."""
     from datasets.medmnist_code import get_medmnist_datasets
     from torch.utils.data import DataLoader
 
+    eval_every = max(1, int(server_eval_every))
     resolved_size = parse_image_size(img_size)
     _, _, test_dataset, _ = get_medmnist_datasets(dataset_name, download=True, img_size=resolved_size)
     test_loader = DataLoader(test_dataset, batch_size=64, shuffle=False, num_workers=0)
@@ -428,6 +431,11 @@ def _get_evaluate_fn(
         parameters_ndarrays: List[np.ndarray],
         config: Dict[str, Scalar],
     ) -> Optional[Tuple[float, Dict[str, Scalar]]]:
+        if server_round > 0 and eval_every > 1:
+            is_scheduled = (server_round % eval_every == 0)
+            is_final = (total_rounds is not None and server_round >= int(total_rounds))
+            if not (is_scheduled or is_final):
+                return None
         base_model = get_model(model_name, num_classes=num_classes, input_size=(resolved_size, resolved_size)).to(device)
         set_parameters(base_model, parameters_ndarrays)
         base_model.eval()
@@ -937,6 +945,12 @@ def main():
         help=f"Enable server-side centralized evaluation (default: {yaml_cfg.get('server_eval', True)})",
     )
     parser.add_argument(
+        "--server_eval_every",
+        type=int,
+        default=yaml_cfg.get("server_eval_every", 1),
+        help=f"Run server-side centralized evaluation every N rounds (final round always evaluated) (default: {yaml_cfg.get('server_eval_every', 1)})",
+    )
+    parser.add_argument(
         "--local_test",
         action=argparse.BooleanOptionalAction,
         default=yaml_cfg.get("local_test", False),
@@ -1039,6 +1053,7 @@ def main():
         raise ValueError(f"Dataset '{args.dataset}' not found in MedMNIST INFO. Available datasets: {list(INFO.keys())}")
     num_classes = len(INFO[data_flag]['label'])
     args.img_size = parse_image_size(args.img_size)
+    args.server_eval_every = max(1, int(args.server_eval_every or 1))
 
     print(f"\n{'='*60}")
     print(f"  FedMedAI FL Server")
@@ -1078,7 +1093,7 @@ def main():
         "fedbn_scaffold", "bn_scaffold", "scaffold_fedbn",
     )
     is_fedbn_strat = args.strategy.lower() in fedbn_strategies
-    print(f"  Server Eval  : {args.server_eval}")
+    print(f"  Server Eval  : {args.server_eval}" + (f" (every {args.server_eval_every} rounds, final round always)" if args.server_eval and args.server_eval_every > 1 else ""))
     if is_fedbn_strat:
         print(f"  Multi-BN     : {bool(args.server_eval)}")
     print(f"  Local Test   : {args.local_test}")
@@ -1210,6 +1225,8 @@ def main():
             img_size=args.img_size,
             bn_states_getter=bn_getter,
             require_multi_bn=require_multi_bn,
+            server_eval_every=args.server_eval_every,
+            total_rounds=args.rounds,
         )
         if is_fedbn_strat:
             print("  [Server] Centralized server evaluation enabled with Multi-BN (min_entropy routing).")
@@ -1250,9 +1267,11 @@ def main():
     print(f"  Avg Round Time : {summary.get('avg_round_time_seconds', 0):.1f}s")
     print(f"  Best Metric    : {summary.get('best_metric', 'N/A')} (Round {summary.get('best_round', 'N/A')})")
     if summary.get("best_global_accuracy") is not None:
+        g_best_r = summary.get("best_global_accuracy_round", "N/A")
+        g_conv_r = summary.get("global_conv_round")
+        g_rnd_str = f"Conv R{g_conv_r} / Best R{g_best_r}" if g_conv_r is not None else f"Round {g_best_r}"
         print(
-            f"  Best Global Acc: {summary['best_global_accuracy']*100:.2f}% "
-            f"(Round {summary.get('best_global_accuracy_round', 'N/A')})"
+            f"  Best Global Acc: {summary['best_global_accuracy']*100:.2f}% ({g_rnd_str})"
         )
     if summary.get("best_global_loss") is not None:
         print(f"  Best Global Loss: {summary['best_global_loss']:.4f}")
@@ -1266,11 +1285,17 @@ def main():
             f"F1={summary.get('best_global_f1_score', 0.0):.4f}"
         )
     if summary.get("bmcta") is not None:
-        print(f"  BMCTA          : {summary['bmcta']*100:.2f}% (Round {summary.get('bmcta_round', 'N/A')})")
+        m_best_r = summary.get("bmcta_round", "N/A")
+        m_conv_r = summary.get("bmcta_conv_round")
+        m_rnd_str = f"Conv R{m_conv_r} / Best R{m_best_r}" if m_conv_r is not None else f"Round {m_best_r}"
+        print(f"  BMCTA          : {summary['bmcta']*100:.2f}% ({m_rnd_str})")
     if summary.get("bmcta_loss") is not None:
         print(f"  BMCTA Loss     : {summary['bmcta_loss']:.4f}")
     if summary.get("bta") is not None:
-        print(f"  BTA (Client)   : {summary['bta']*100:.2f}% (Round {summary.get('bta_round', 'N/A')})")
+        b_best_r = summary.get("bta_round", "N/A")
+        b_conv_r = summary.get("bta_conv_round")
+        b_rnd_str = f"Conv R{b_conv_r} / Best R{b_best_r}" if b_conv_r is not None else f"Round {b_best_r}"
+        print(f"  BTA (Client)   : {summary['bta']*100:.2f}% ({b_rnd_str})")
     if summary.get("bta_loss") is not None:
         print(f"  BTA Loss       : {summary['bta_loss']:.4f}")
     if summary.get("bta_f1_score") is not None:
@@ -1323,6 +1348,7 @@ def main():
         "lr_decay_gamma": args.lr_decay_gamma,
         "server_lr_min": args.server_lr_min,
         "server_eval_enabled": args.server_eval,
+        "server_eval_every": int(args.server_eval_every),
         "multi_bn_enabled": bool(args.server_eval and is_fedbn_strat),
         "server_address": f"{args.host}:{args.port}",
         "early_stop_patience": args.early_stop_patience,

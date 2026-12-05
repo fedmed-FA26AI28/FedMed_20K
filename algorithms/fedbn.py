@@ -27,7 +27,7 @@ from flwr.common import (
 from flwr.common.logger import log
 from flwr.server.client_proxy import ClientProxy
 
-from algorithms.base import FedStrategyBase
+from algorithms.base import FedStrategyBase, _accumulate_eval_confusion_matrix
 from models.utils import get_bn_mask, get_parameters
 from monitoring.metrics import FLMetricsRecorder
 
@@ -89,86 +89,6 @@ def _cache_client_bn_states(
         if bn_state:
             cid = _resolve_client_cid(proxy, fit_res)
             target_store[cid] = bn_state
-
-
-def _accumulate_eval_confusion_matrix(
-    recorder: FLMetricsRecorder,
-    results: List[Tuple[ClientProxy, Any]],
-    server_round: int,
-    prev_bta: float,
-    prev_bta_round: int,
-    metrics_aggregated: Optional[Dict[str, Scalar]],
-    strategy_tag: str = "FedBN",
-) -> Optional[Dict[str, Scalar]]:
-    """Accumulate client confusion matrices for macro P/R/F1 and BTA synchronization."""
-    if not results or not hasattr(recorder, "record_accumulated_confusion_matrix"):
-        return metrics_aggregated
-
-    cm_total: Optional[np.ndarray] = None
-    num_cm_clients = 0
-    for _, eval_res in results:
-        num_examples = int(getattr(eval_res, "num_examples", 0) or 0)
-        if num_examples <= 0:
-            continue
-        m = getattr(eval_res, "metrics", None) or {}
-        cm_raw = m.get("confusion_matrix_json")
-        if not cm_raw:
-            continue
-        try:
-            cm_client = np.asarray(
-                json.loads(cm_raw) if isinstance(cm_raw, str) else cm_raw,
-                dtype=np.int64,
-            )
-            if cm_client.ndim != 2 or cm_client.shape[0] != cm_client.shape[1]:
-                continue
-            if cm_total is None:
-                cm_total = cm_client.copy()
-            elif cm_client.shape == cm_total.shape:
-                cm_total += cm_client
-            else:
-                log(
-                    WARNING,
-                    "[%s] Skipping mismatched confusion matrix shape %s (expected %s) at round %d",
-                    strategy_tag,
-                    cm_client.shape,
-                    cm_total.shape,
-                    server_round,
-                )
-                continue
-            num_cm_clients += 1
-        except Exception as e:
-            log(WARNING, "[%s] Failed to parse client confusion_matrix_json: %s", strategy_tag, e)
-
-    if cm_total is not None and cm_total.sum() > 0:
-        is_new_bta = (
-            recorder.bta_round == server_round
-            and (prev_bta_round == 0 or recorder.bta > prev_bta + 1e-5)
-        )
-        report = recorder.record_accumulated_confusion_matrix(
-            server_round=server_round,
-            cm_total=cm_total,
-            is_new_bta=is_new_bta,
-        )
-        if metrics_aggregated is None:
-            metrics_aggregated = {}
-        metrics_aggregated["precision"] = float(report["precision"])
-        metrics_aggregated["recall"] = float(report["recall"])
-        metrics_aggregated["f1_score"] = float(report["f1_score"])
-        log(
-            INFO,
-            "[%s] Round %d Accumulated CM (%d clients, N=%d) | Acc: %.2f%% | Macro P: %.4f | R: %.4f | F1: %.4f%s",
-            strategy_tag,
-            server_round,
-            num_cm_clients,
-            int(report["total_samples"]),
-            float(report["accuracy"]) * 100.0,
-            float(report["precision"]),
-            float(report["recall"]),
-            float(report["f1_score"]),
-            " [NEW BTA]" if is_new_bta else "",
-        )
-
-    return metrics_aggregated
 
 
 def _fedbn_aggregate(
@@ -404,32 +324,6 @@ class FedBNStrategy(FedStrategyBase):
             cid: {k: v.detach().cpu().clone() for k, v in bn_sd.items()}
             for cid, bn_sd in self._latest_client_bn_states.items()
         }
-
-    def aggregate_evaluate(
-        self,
-        server_round: int,
-        results: List[Tuple[ClientProxy, Any]],
-        failures: List[Union[Tuple[ClientProxy, Any], BaseException]],
-    ) -> Tuple[Optional[float], Dict[str, Scalar]]:
-        """Aggregate client evaluations and accumulate global confusion matrix for P/R/F1."""
-        prev_bta = self.recorder.bta
-        prev_bta_round = self.recorder.bta_round
-
-        loss_aggregated, metrics_aggregated = super().aggregate_evaluate(
-            server_round, results, failures
-        )
-
-        metrics_aggregated = _accumulate_eval_confusion_matrix(
-            recorder=self.recorder,
-            results=results,
-            server_round=server_round,
-            prev_bta=prev_bta,
-            prev_bta_round=prev_bta_round,
-            metrics_aggregated=metrics_aggregated,
-            strategy_tag="FedBN",
-        )
-
-        return loss_aggregated, metrics_aggregated
 
     def configure_evaluate(
         self, server_round: int, parameters: Parameters, client_manager

@@ -10,6 +10,7 @@ with shared functionality:
 - Unified artifact and summary reporting.
 """
 
+import json
 import time
 from logging import INFO, WARNING
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -97,6 +98,86 @@ def _format_device_details(results: List[Tuple[ClientProxy, FitRes]]) -> str:
         if cid is not None or ip is not None:
             details.append(f"Client {cid} (IPv4: {ip or 'unknown'}, {dtype or 'unknown'})")
     return " | ".join(details) if details else ""
+
+
+def _accumulate_eval_confusion_matrix(
+    recorder: FLMetricsRecorder,
+    results: List[Tuple[ClientProxy, Any]],
+    server_round: int,
+    prev_bta: float,
+    prev_bta_round: int,
+    metrics_aggregated: Optional[Dict[str, Scalar]],
+    strategy_tag: str = "FedAvg",
+) -> Optional[Dict[str, Scalar]]:
+    """Accumulate client confusion matrices for macro P/R/F1 and BTA synchronization."""
+    if not results or not hasattr(recorder, "record_accumulated_confusion_matrix"):
+        return metrics_aggregated
+
+    cm_total: Optional[np.ndarray] = None
+    num_cm_clients = 0
+    for _, eval_res in results:
+        num_examples = int(getattr(eval_res, "num_examples", 0) or 0)
+        if num_examples <= 0:
+            continue
+        m = getattr(eval_res, "metrics", None) or {}
+        cm_raw = m.get("confusion_matrix_json")
+        if not cm_raw:
+            continue
+        try:
+            cm_client = np.asarray(
+                json.loads(cm_raw) if isinstance(cm_raw, str) else cm_raw,
+                dtype=np.int64,
+            )
+            if cm_client.ndim != 2 or cm_client.shape[0] != cm_client.shape[1]:
+                continue
+            if cm_total is None:
+                cm_total = cm_client.copy()
+            elif cm_client.shape == cm_total.shape:
+                cm_total += cm_client
+            else:
+                log(
+                    WARNING,
+                    "[%s] Skipping mismatched confusion matrix shape %s (expected %s) at round %d",
+                    strategy_tag,
+                    cm_client.shape,
+                    cm_total.shape,
+                    server_round,
+                )
+                continue
+            num_cm_clients += 1
+        except Exception as e:
+            log(WARNING, "[%s] Failed to parse client confusion_matrix_json: %s", strategy_tag, e)
+
+    if cm_total is not None and cm_total.sum() > 0:
+        is_new_bta = (
+            recorder.bta_round == server_round
+            and (prev_bta_round == 0 or recorder.bta > prev_bta + 1e-5)
+        )
+        report = recorder.record_accumulated_confusion_matrix(
+            server_round=server_round,
+            cm_total=cm_total,
+            is_new_bta=is_new_bta,
+        )
+        if metrics_aggregated is None:
+            metrics_aggregated = {}
+        metrics_aggregated["precision"] = float(report["precision"])
+        metrics_aggregated["recall"] = float(report["recall"])
+        metrics_aggregated["f1_score"] = float(report["f1_score"])
+        log(
+            INFO,
+            "[%s] Round %d Accumulated CM (%d clients, N=%d) | Acc: %.2f%% | Macro P: %.4f | R: %.4f | F1: %.4f%s",
+            strategy_tag,
+            server_round,
+            num_cm_clients,
+            int(report["total_samples"]),
+            float(report["accuracy"]) * 100.0,
+            float(report["precision"]),
+            float(report["recall"]),
+            float(report["f1_score"]),
+            " [NEW BTA]" if is_new_bta else "",
+        )
+
+    return metrics_aggregated
 
 
 class FedStrategyBase(FlwrFedAvg):
@@ -326,6 +407,12 @@ class FedStrategyBase(FlwrFedAvg):
                         "device_ipv4": str(m.get("device_ipv4", "")),
                         "device_type": str(m.get("device_type", "")),
                     }
+                    if m.get("training_time") is not None:
+                        round_pkg["training_time"] = float(m["training_time"])
+                    if m.get("local_epochs") is not None:
+                        round_pkg["local_epochs"] = int(m["local_epochs"])
+                    if m.get("epochs_run") is not None:
+                        round_pkg["epochs_run"] = int(m["epochs_run"])
                     if "eval_loss" in m and m["eval_loss"] is not None:
                         round_pkg["eval_loss"] = float(m["eval_loss"])
                     if "eval_accuracy" in m and m["eval_accuracy"] is not None:
@@ -344,6 +431,12 @@ class FedStrategyBase(FlwrFedAvg):
                         "weight_size_kb": round_pkg["weight_size_kb"],
                         "num_samples": round_pkg["num_samples"],
                     }
+                    if "training_time" in round_pkg:
+                        fit_entry["training_time"] = round_pkg["training_time"]
+                    if "local_epochs" in round_pkg:
+                        fit_entry["local_epochs"] = round_pkg["local_epochs"]
+                    if "epochs_run" in round_pkg:
+                        fit_entry["epochs_run"] = round_pkg["epochs_run"]
                     self.recorder.client_full_histories[int_cid] = self._merge_round_records(
                         self.recorder.client_full_histories.get(int_cid, []),
                         [fit_entry],
@@ -588,12 +681,23 @@ class FedStrategyBase(FlwrFedAvg):
         self._record_and_emit_client_evaluate(server_round, results)
 
         if results and hasattr(self.recorder, "record_federated_eval_results"):
+            prev_bta = self.recorder.bta
+            prev_bta_round = self.recorder.bta_round
             self.recorder.record_federated_eval_results(
                 server_round=server_round,
                 results=results,
                 metrics_aggregated=metrics_aggregated or {},
                 local_test=self.local_test,
                 loss_aggregated=loss_aggregated,
+            )
+            metrics_aggregated = _accumulate_eval_confusion_matrix(
+                recorder=self.recorder,
+                results=results,
+                server_round=server_round,
+                prev_bta=prev_bta,
+                prev_bta_round=prev_bta_round,
+                metrics_aggregated=metrics_aggregated,
+                strategy_tag=self.strategy_name,
             )
             comb_acc = metrics_aggregated.get("accuracy", 0.0) if metrics_aggregated else 0.0
             loss_prefix = f"Loss: {float(loss_aggregated):.4f} | " if loss_aggregated is not None else ""
@@ -626,7 +730,7 @@ class FedStrategyBase(FlwrFedAvg):
                     self.recorder.bta_round,
                 )
 
-        if metrics_aggregated:
+        if metrics_aggregated and not (self.server_eval and self.evaluate_fn is not None):
             self.check_early_stopping(
                 server_round=server_round,
                 metrics=metrics_aggregated,

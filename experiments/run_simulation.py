@@ -54,6 +54,7 @@ from datasets.partition import (
     get_partition_path,
     get_partition_plot_path,
 )
+from monitoring.metrics import compute_convergence_round
 from utils.path_utils import sanitize_run_name
 
 
@@ -385,6 +386,7 @@ def run_single_experiment(
     fedsld_epsilon: float = 1e-6,
     fedsld_reduction: str = "mean",
     img_size: int = 28,
+    server_eval_every: int = 1,
 ) -> Dict[str, Any]:
     """Execute a single FL training run (1 Server + N Clients) as isolated subprocesses."""
     resolved_img_size = parse_image_size(img_size)
@@ -454,6 +456,7 @@ def run_single_experiment(
         server_cmd.append("--server_eval")
     else:
         server_cmd.append("--no-server_eval")
+    server_cmd.extend(["--server_eval_every", str(max(1, int(server_eval_every)))])
     if local_test:
         server_cmd.append("--local_test")
     else:
@@ -769,6 +772,28 @@ def run_single_experiment(
             metadata = fl_data.get("metadata", {})
             rounds_history = fl_data.get("rounds_history", [])
 
+            def _opt_float(val: Any) -> Optional[float]:
+                return float(val) if val is not None else None
+
+            def _opt_int(val: Any) -> Optional[int]:
+                return int(val) if val is not None else None
+
+            bta_conv_round = _opt_int(summary.get("bta_conv_round"))
+            if bta_conv_round is None and summary.get("bta") is not None and rounds_history:
+                bta_conv_round = compute_convergence_round(
+                    [(rh.get("round"), rh.get("wcta")) for rh in rounds_history]
+                )
+            bmcta_conv_round = _opt_int(summary.get("bmcta_conv_round"))
+            if bmcta_conv_round is None and summary.get("bmcta") is not None and rounds_history:
+                bmcta_conv_round = compute_convergence_round(
+                    [(rh.get("round"), rh.get("mcta")) for rh in rounds_history]
+                )
+            global_conv_round = _opt_int(summary.get("global_conv_round"))
+            if global_conv_round is None and summary.get("best_global_accuracy") is not None and rounds_history:
+                global_conv_round = compute_convergence_round(
+                    [(rh.get("round"), rh.get("eval_accuracy")) for rh in rounds_history]
+                )
+
             run_metrics = {
                 "strategy": strategy,
                 "partition_mode": partition_mode,
@@ -786,58 +811,34 @@ def run_single_experiment(
                 "batch_size": batch_size,
                 "lr_mode": lr_mode,
                 "learning_rate": learning_rate,
-                "final_test_accuracy": float(
-                    summary.get("final_global_accuracy")
-                    or summary.get("final_client_wcta")
-                    or summary.get("final_eval_accuracy")
-                    or summary.get("final_client_test_accuracy")
-                    or summary.get("bmcta")
-                    or 0.0
-                ),
-                "best_test_accuracy": float(
-                    summary.get("best_global_accuracy")
-                    or summary.get("bta")
-                    or summary.get("best_eval_accuracy")
-                    or summary.get("bmcta")
-                    or 0.0
-                ),
-                "best_round": int(
-                    summary.get("best_global_accuracy_round")
-                    or summary.get("bta_round")
-                    or summary.get("bmcta_round")
-                    or 0
-                ),
-                "final_test_loss": float(
-                    summary.get("final_global_loss")
-                    or summary.get("final_client_wctl")
-                    or summary.get("final_eval_loss")
-                    or summary.get("final_client_test_loss")
-                    or summary.get("bmcta_loss")
-                    or 0.0
-                ),
-                "best_test_loss": float(
-                    summary.get("best_global_loss")
-                    or summary.get("bta_loss")
-                    or summary.get("best_eval_loss")
-                    or summary.get("bmcta_loss")
-                    or 0.0
-                ),
+                "local_test": bool(local_test),
+                "bta": _opt_float(summary.get("bta")),
+                "bta_round": _opt_int(summary.get("bta_round")),
+                "bta_conv_round": bta_conv_round,
+                "bta_loss": _opt_float(summary.get("bta_loss")),
+                "bta_precision": _opt_float(summary.get("bta_precision")),
+                "bta_recall": _opt_float(summary.get("bta_recall")),
+                "bta_f1_score": _opt_float(summary.get("bta_f1_score")),
+                "final_client_wcta": _opt_float(summary.get("final_client_wcta")),
+                "final_client_wctl": _opt_float(summary.get("final_client_wctl")),
+                "bmcta": _opt_float(summary.get("bmcta")),
+                "bmcta_round": _opt_int(summary.get("bmcta_round")),
+                "bmcta_conv_round": bmcta_conv_round,
+                "bmcta_loss": _opt_float(summary.get("bmcta_loss")),
                 "server_eval": bool(server_eval),
-                "best_global_accuracy": float(summary["best_global_accuracy"]) if summary.get("best_global_accuracy") is not None else None,
-                "best_global_accuracy_round": int(summary["best_global_accuracy_round"]) if summary.get("best_global_accuracy_round") is not None else None,
-                "final_global_accuracy": float(summary["final_global_accuracy"]) if summary.get("final_global_accuracy") is not None else None,
-                "best_global_loss": float(summary["best_global_loss"]) if summary.get("best_global_loss") is not None else None,
-                "final_global_loss": float(summary["final_global_loss"]) if summary.get("final_global_loss") is not None else None,
-                "bmcta": float(summary["bmcta"]) if summary.get("bmcta") is not None else None,
-                "bmcta_round": int(summary["bmcta_round"]) if summary.get("bmcta_round") is not None else None,
-                "bmcta_loss": float(summary["bmcta_loss"]) if summary.get("bmcta_loss") is not None else None,
-                "bta": float(summary["bta"]) if summary.get("bta") is not None else None,
-                "bta_round": int(summary["bta_round"]) if summary.get("bta_round") is not None else None,
-                "bta_loss": float(summary["bta_loss"]) if summary.get("bta_loss") is not None else None,
-                "total_parameters": int(summary["total_parameters"]) if summary.get("total_parameters") is not None else None,
-                "weight_size_kb": float(summary["weight_payload_size_kb"]) if summary.get("weight_payload_size_kb") is not None else None,
-                "checkpoint_file_size_kb": float(summary["checkpoint_file_size_kb"]) if summary.get("checkpoint_file_size_kb") is not None else None,
-                "local_test": local_test,
+                "server_eval_every": int(metadata.get("server_eval_every", server_eval_every)),
+                "best_global_accuracy": _opt_float(summary.get("best_global_accuracy")),
+                "best_global_accuracy_round": _opt_int(summary.get("best_global_accuracy_round")),
+                "global_conv_round": global_conv_round,
+                "best_global_loss": _opt_float(summary.get("best_global_loss")),
+                "final_global_accuracy": _opt_float(summary.get("final_global_accuracy")),
+                "final_global_loss": _opt_float(summary.get("final_global_loss")),
+                "best_global_precision": _opt_float(summary.get("best_global_precision")),
+                "best_global_recall": _opt_float(summary.get("best_global_recall")),
+                "best_global_f1_score": _opt_float(summary.get("best_global_f1_score")),
+                "total_parameters": _opt_int(summary.get("total_parameters")),
+                "weight_size_kb": _opt_float(summary.get("weight_payload_size_kb")),
+                "checkpoint_file_size_kb": _opt_float(summary.get("checkpoint_file_size_kb")),
                 "augment": augment,
                 "random_crop": random_crop,
                 "random_flip": random_flip,
@@ -848,34 +849,27 @@ def run_single_experiment(
                 "run_dir": str(run_dir),
                 "rounds_history": rounds_history,
             }
-            if summary.get("best_global_precision") is not None:
-                run_metrics["best_global_precision"] = float(summary["best_global_precision"])
-            if summary.get("best_global_recall") is not None:
-                run_metrics["best_global_recall"] = float(summary["best_global_recall"])
-            if summary.get("best_global_f1_score") is not None:
-                run_metrics["best_global_f1_score"] = float(summary["best_global_f1_score"])
-            if summary.get("bta_precision") is not None:
-                run_metrics["bta_precision"] = float(summary["bta_precision"])
-            if summary.get("bta_recall") is not None:
-                run_metrics["bta_recall"] = float(summary["bta_recall"])
-            if summary.get("bta_f1_score") is not None:
-                run_metrics["bta_f1_score"] = float(summary["bta_f1_score"])
-            if local_test and run_metrics.get("bmcta") is not None:
-                global_str = (
-                    f"Global: {run_metrics['best_global_accuracy']*100:.2f}% (R{run_metrics.get('best_global_accuracy_round', 0)}) | "
-                    if run_metrics.get("best_global_accuracy") is not None
-                    else ""
+
+            def _fmt_cb(conv_v: Optional[int], best_v: Optional[int]) -> str:
+                if best_v is None:
+                    return "N/A"
+                return f"Conv R{conv_v} / Best R{best_v}" if conv_v is not None else f"R{best_v}"
+
+            parts_msg = []
+            if run_metrics.get("bta") is not None:
+                parts_msg.append(
+                    f"BTA: {run_metrics['bta']*100:.2f}% ({_fmt_cb(run_metrics['bta_conv_round'], run_metrics['bta_round'])})"
                 )
-                bmcta_loss_str = f"BMCTA Loss: {run_metrics['bmcta_loss']:.4f} | " if run_metrics.get("bmcta_loss") is not None else ""
-                bmcta_str = f"BMCTA: {run_metrics['bmcta']*100:.2f}% (R{run_metrics.get('bmcta_round', 0)}) | {bmcta_loss_str}"
-                bta_str = f"BTA: {run_metrics['bta']*100:.2f}% (R{run_metrics.get('bta_round', 0)}) | " if run_metrics.get("bta") is not None else ""
-                print(f"  [Success] Finished {strategy.upper()} ({partition_mode}) [Local Test]: "
-                      f"{global_str}{bmcta_str}{bta_str}"
-                      f"Time: {run_metrics['total_time_seconds']:.1f}s")
-            else:
-                print(f"  [Success] Finished {strategy.upper()} ({partition_mode}): "
-                      f"Best Acc: {run_metrics['best_test_accuracy']*100:.2f}% (R{run_metrics['best_round']}) | "
-                      f"Time: {run_metrics['total_time_seconds']:.1f}s")
+            if run_metrics.get("bmcta") is not None:
+                parts_msg.append(
+                    f"BMCTA: {run_metrics['bmcta']*100:.2f}% ({_fmt_cb(run_metrics['bmcta_conv_round'], run_metrics['bmcta_round'])})"
+                )
+            if run_metrics.get("best_global_accuracy") is not None:
+                parts_msg.append(
+                    f"Global: {run_metrics['best_global_accuracy']*100:.2f}% ({_fmt_cb(run_metrics['global_conv_round'], run_metrics['best_global_accuracy_round'])})"
+                )
+            parts_msg.append(f"Time: {run_metrics['total_time_seconds']:.1f}s")
+            print(f"  [Success] Finished {strategy.upper()} ({partition_mode}): " + " | ".join(parts_msg))
             return run_metrics
         except Exception as e:
             pass
@@ -905,10 +899,14 @@ def run_single_experiment(
         except Exception:
             pass
 
-    best_acc = max((h["eval_accuracy"] for h in fallback_history), default=0.0)
-    best_r = next((h["round"] for h in fallback_history if h["eval_accuracy"] == best_acc), 0) if fallback_history else 0
-    final_acc = fallback_history[-1]["eval_accuracy"] if fallback_history else 0.0
-    final_loss = fallback_history[-1]["eval_loss"] if fallback_history else 0.0
+    best_acc = max((h["eval_accuracy"] for h in fallback_history), default=None)
+    best_r = next((h["round"] for h in fallback_history if h["eval_accuracy"] == best_acc), None) if (fallback_history and best_acc is not None) else None
+    final_acc = fallback_history[-1]["eval_accuracy"] if fallback_history else None
+    final_loss = fallback_history[-1]["eval_loss"] if fallback_history else None
+    best_loss = min((h["eval_loss"] for h in fallback_history), default=None)
+    global_conv_fb = compute_convergence_round(
+        [(h["round"], h["eval_accuracy"]) for h in fallback_history]
+    ) if fallback_history else None
 
     run_metrics = {
         "strategy": strategy,
@@ -927,11 +925,34 @@ def run_single_experiment(
         "batch_size": batch_size,
         "lr_mode": lr_mode,
         "learning_rate": learning_rate,
-        "final_test_accuracy": final_acc,
-        "best_test_accuracy": best_acc,
-        "best_round": best_r,
-        "final_test_loss": final_loss,
-        "best_test_loss": min((h["eval_loss"] for h in fallback_history), default=0.0),
+        "local_test": bool(local_test),
+        "bta": None,
+        "bta_round": None,
+        "bta_conv_round": None,
+        "bta_loss": None,
+        "bta_precision": None,
+        "bta_recall": None,
+        "bta_f1_score": None,
+        "final_client_wcta": None,
+        "final_client_wctl": None,
+        "bmcta": None,
+        "bmcta_round": None,
+        "bmcta_conv_round": None,
+        "bmcta_loss": None,
+        "server_eval": bool(server_eval),
+        "server_eval_every": int(server_eval_every),
+        "best_global_accuracy": best_acc,
+        "best_global_accuracy_round": best_r,
+        "global_conv_round": global_conv_fb,
+        "best_global_loss": best_loss,
+        "final_global_accuracy": final_acc,
+        "final_global_loss": final_loss,
+        "best_global_precision": None,
+        "best_global_recall": None,
+        "best_global_f1_score": None,
+        "augment": augment,
+        "random_crop": random_crop,
+        "random_flip": random_flip,
         "total_time_seconds": total_wall_time,
         "avg_round_time_seconds": (total_wall_time / max(len(fallback_history), 1)) if fallback_history else 0.0,
         "early_stopped": False,
@@ -939,9 +960,9 @@ def run_single_experiment(
         "run_dir": str(run_dir),
         "rounds_history": fallback_history,
     }
-    if fallback_history:
+    if fallback_history and best_acc is not None:
         print(f"  [Partial Recovery] Recovered {len(fallback_history)} rounds from server.log: "
-              f"Best Acc: {best_acc*100:.2f}% (R{best_r}) | Time: {total_wall_time:.1f}s")
+              f"Best Global Acc: {best_acc*100:.2f}% (R{best_r}) | Time: {total_wall_time:.1f}s")
     return run_metrics
 
 
@@ -1071,14 +1092,24 @@ def plot_loss_curves(df_history: pd.DataFrame, dataset_name: str, partitions: Li
     plt.close(fig)
 
 
-def plot_accuracy_barchart(df_summary: pd.DataFrame, dataset_name: str, strategies: List[str], partitions: List[str], output_path: Path):
-    if df_summary.empty:
+def plot_accuracy_barchart(
+    df_summary: pd.DataFrame,
+    dataset_name: str,
+    strategies: List[str],
+    partitions: List[str],
+    output_path: Path,
+    metric_col: str = "bta",
+    metric_label: str = "Client BTA",
+):
+    if df_summary.empty or metric_col not in df_summary.columns or not df_summary[metric_col].notna().any():
         return
 
-    pivot_acc = df_summary.pivot(index="partition_mode", columns="strategy", values="best_test_accuracy") * 100
+    pivot_acc = df_summary.pivot(index="partition_mode", columns="strategy", values=metric_col) * 100
     existing_strats = [s for s in strategies if s in pivot_acc.columns]
     existing_parts = [p for p in partitions if p in pivot_acc.index]
     pivot_acc = pivot_acc.reindex(index=existing_parts, columns=existing_strats)
+    if pivot_acc.dropna(how="all").empty:
+        return
 
     fig, ax = plt.subplots(figsize=(8.5, 5))
     x = np.arange(len(existing_parts))
@@ -1093,12 +1124,13 @@ def plot_accuracy_barchart(df_summary: pd.DataFrame, dataset_name: str, strategi
             if not np.isnan(h) and h > 0:
                 ax.annotate(f"{h:.1f}%", xy=(rect.get_x() + rect.get_width() / 2, h), xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", fontsize=7.5, fontweight="bold")
 
-    ax.set_ylabel("Best Test Accuracy (%)", fontsize=10, fontweight="bold")
+    ax.set_ylabel(f"{metric_label} (%)", fontsize=10, fontweight="bold")
     ax.set_xlabel("Partition Mode", fontsize=10, fontweight="bold")
-    ax.set_title(f"Best Accuracy Comparison ({dataset_name.upper()})", fontsize=12, fontweight="bold", pad=12)
+    ax.set_title(f"{metric_label} Comparison ({dataset_name.upper()})", fontsize=12, fontweight="bold", pad=12)
     ax.set_xticks(x)
     ax.set_xticklabels([f"{p}" for p in existing_parts], fontsize=9)
-    ax.set_ylim(0, min(100, max(pivot_acc.max().max() * 1.15, 50) if not pivot_acc.empty else 100))
+    max_val = np.nanmax(pivot_acc.values)
+    ax.set_ylim(0, min(100, max(float(max_val) * 1.15 if np.isfinite(max_val) else 50.0, 50.0)))
     ax.grid(axis="y", linestyle="--", alpha=0.5)
     ax.legend(frameon=True, fontsize=9, loc="upper right")
 
@@ -1142,14 +1174,24 @@ def plot_runtime_barchart(df_summary: pd.DataFrame, dataset_name: str, strategie
     plt.close(fig)
 
 
-def plot_accuracy_heatmap(df_summary: pd.DataFrame, dataset_name: str, strategies: List[str], partitions: List[str], output_path: Path):
-    if df_summary.empty:
+def plot_accuracy_heatmap(
+    df_summary: pd.DataFrame,
+    dataset_name: str,
+    strategies: List[str],
+    partitions: List[str],
+    output_path: Path,
+    metric_col: str = "bta",
+    metric_label: str = "Client BTA",
+):
+    if df_summary.empty or metric_col not in df_summary.columns or not df_summary[metric_col].notna().any():
         return
 
-    pivot_acc = df_summary.pivot(index="strategy", columns="partition_mode", values="best_test_accuracy") * 100
+    pivot_acc = df_summary.pivot(index="strategy", columns="partition_mode", values=metric_col) * 100
     existing_strats = [s for s in strategies if s in pivot_acc.index]
     existing_parts = [p for p in partitions if p in pivot_acc.columns]
     pivot_acc = pivot_acc.reindex(index=existing_strats, columns=existing_parts)
+    if pivot_acc.dropna(how="all").empty:
+        return
 
     fig, ax = plt.subplots(figsize=(6.5, max(4.0, len(existing_strats) * 0.8)))
     data = pivot_acc.values
@@ -1167,9 +1209,9 @@ def plot_accuracy_heatmap(df_summary: pd.DataFrame, dataset_name: str, strategie
     ax.set_yticks(np.arange(len(existing_strats)))
     ax.set_xticklabels([f"{p}" for p in existing_parts], fontsize=10, fontweight="bold")
     ax.set_yticklabels([s.upper() for s in existing_strats], fontsize=10, fontweight="bold")
-    ax.set_title(f"Best Test Accuracy Heatmap ({dataset_name.upper()})", fontsize=11, fontweight="bold", pad=12)
+    ax.set_title(f"{metric_label} Heatmap ({dataset_name.upper()})", fontsize=11, fontweight="bold", pad=12)
     cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label("Accuracy (%)", fontsize=9)
+    cbar.set_label(f"{metric_label} (%)", fontsize=9)
     plt.tight_layout()
     plt.savefig(output_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -1207,6 +1249,20 @@ def generate_markdown_report(
             f.write("\n".join(lines))
         return
 
+    def _fmt_conv_best_md(conv_v: Any, best_v: Any) -> str:
+        has_b = pd.notna(best_v)
+        has_c = pd.notna(conv_v)
+        if has_c and has_b:
+            return f"R{int(conv_v)} / R{int(best_v)}"
+        if has_b:
+            return f"R{int(best_v)}"
+        return "N/A"
+
+    def _fmt_prf_md(p_v: Any, r_v: Any, f_v: Any) -> str:
+        if pd.notna(p_v) and pd.notna(r_v) and pd.notna(f_v):
+            return f"{float(p_v):.4f} / {float(r_v):.4f} / {float(f_v):.4f}"
+        return "N/A"
+
     for d in datasets:
         sub_d = df_summary[df_summary["dataset"] == d]
         if sub_d.empty:
@@ -1215,11 +1271,23 @@ def generate_markdown_report(
         for p in partitions:
             sub = sub_d[sub_d["partition_mode"] == p]
             if not sub.empty:
-                best_row = sub.loc[sub["best_test_accuracy"].idxmax()]
-                lines.append(f"- **Partition = {p}:** **[BEST] {best_row['strategy'].upper()}** achieved **{best_row['best_test_accuracy']*100:.2f}%** accuracy in Round {int(best_row['best_round'])} (runtime: {best_row['total_time_seconds']:.1f}s).")
+                summary_bits = []
+                if "bta" in sub.columns and sub["bta"].notna().any():
+                    best_bta_row = sub.loc[sub["bta"].idxmax()]
+                    bta_rnd_str = _fmt_conv_best_md(best_bta_row.get("bta_conv_round"), best_bta_row.get("bta_round"))
+                    summary_bits.append(
+                        f"**Client BTA:** **{best_bta_row['strategy'].upper()}** = **{best_bta_row['bta']*100:.2f}%** ({bta_rnd_str})"
+                    )
+                if "best_global_accuracy" in sub.columns and sub["best_global_accuracy"].notna().any():
+                    best_gl_row = sub.loc[sub["best_global_accuracy"].idxmax()]
+                    gl_rnd_str = _fmt_conv_best_md(best_gl_row.get("global_conv_round"), best_gl_row.get("best_global_accuracy_round"))
+                    summary_bits.append(
+                        f"**Server Global:** **{best_gl_row['strategy'].upper()}** = **{best_gl_row['best_global_accuracy']*100:.2f}%** ({gl_rnd_str})"
+                    )
+                if summary_bits:
+                    lines.append(f"- **Partition = {p}:** " + " | ".join(summary_bits))
         lines.append("")
 
-    has_bmcta = "bmcta" in df_summary.columns and df_summary["bmcta"].notna().any()
     has_model = "model" in df_summary.columns
     has_params = "total_parameters" in df_summary.columns and df_summary["total_parameters"].notna().any()
     has_opt = "optimizer" in df_summary.columns
@@ -1234,51 +1302,52 @@ def generate_markdown_report(
     aug_hdr = " Aug |" if has_aug else ""
     aug_sep = " :---: |" if has_aug else ""
 
-    if has_bmcta:
-        header = f"| Dataset |{model_hdr}{param_hdr}{opt_hdr}{aug_hdr} Strategy | Partition | Final Acc (%) | Best Acc (%) | BMCTA (%) | BMCTA Loss | BTA (%) | Best Round | Final Loss | Total Time |"
-        sep = f"| :--- |{model_sep}{param_sep}{opt_sep}{aug_sep} :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
-        lines.extend([
-            "---",
-            "## 2. Full Simulation Results Matrix",
-            "",
-            header,
-            sep,
-        ])
-        for _, row in df_summary.iterrows():
-            bmcta_val = f"**{row['bmcta']*100:.2f}%** (R{int(row.get('bmcta_round', 0))})" if pd.notna(row.get("bmcta")) else "N/A"
-            bmcta_loss_val = f"{row['bmcta_loss']:.4f}" if pd.notna(row.get("bmcta_loss")) else "N/A"
-            bta_val = f"**{row['bta']*100:.2f}%** (R{int(row.get('bta_round', 0))})" if pd.notna(row.get("bta")) else "N/A"
-            model_col = f"`{row['model']}` | " if has_model else ""
-            if has_params:
-                p_cnt = f"{int(row['total_parameters']):,}" if pd.notna(row.get("total_parameters")) else "N/A"
-                w_sz = f"{row['weight_size_kb']:.1f} KB" if pd.notna(row.get("weight_size_kb")) else "N/A"
-                param_col = f"{p_cnt} | {w_sz} | "
-            else:
-                param_col = ""
-            opt_col = f"`{row['optimizer']}` | " if has_opt else ""
-            aug_col = f"{'Yes' if row.get('augment', True) else 'No'} | " if has_aug else ""
-            lines.append(f"| **{row['dataset']}** | {model_col}{param_col}{opt_col}{aug_col}**{row['strategy'].upper()}** | `{row['partition_mode']}` | {row['final_test_accuracy']*100:.2f}% | **{row['best_test_accuracy']*100:.2f}%** | {bmcta_val} | {bmcta_loss_val} | {bta_val} | R{int(row['best_round'])} | {row['final_test_loss']:.4f} | {row['total_time_seconds']:.1f}s |")
-    else:
-        header = f"| Dataset |{model_hdr}{param_hdr}{opt_hdr}{aug_hdr} Strategy | Partition | Final Acc (%) | Best Acc (%) | Best Round | Final Loss | Total Time |"
-        sep = f"| :--- |{model_sep}{param_sep}{opt_sep}{aug_sep} :--- | :--- | :---: | :---: | :---: | :---: | :---: |"
-        lines.extend([
-            "---",
-            "## 2. Full Simulation Results Matrix",
-            "",
-            header,
-            sep,
-        ])
-        for _, row in df_summary.iterrows():
-            model_col = f"`{row['model']}` | " if has_model else ""
-            if has_params:
-                p_cnt = f"{int(row['total_parameters']):,}" if pd.notna(row.get("total_parameters")) else "N/A"
-                w_sz = f"{row['weight_size_kb']:.1f} KB" if pd.notna(row.get("weight_size_kb")) else "N/A"
-                param_col = f"{p_cnt} | {w_sz} | "
-            else:
-                param_col = ""
-            opt_col = f"`{row['optimizer']}` | " if has_opt else ""
-            aug_col = f"{'Yes' if row.get('augment', True) else 'No'} | " if has_aug else ""
-            lines.append(f"| **{row['dataset']}** | {model_col}{param_col}{opt_col}{aug_col}**{row['strategy'].upper()}** | `{row['partition_mode']}` | {row['final_test_accuracy']*100:.2f}% | **{row['best_test_accuracy']*100:.2f}%** | R{int(row['best_round'])} | {row['final_test_loss']:.4f} | {row['total_time_seconds']:.1f}s |")
+    header = (
+        f"| Dataset |{model_hdr}{param_hdr}{opt_hdr}{aug_hdr} Strategy | Partition | "
+        f"BTA (%) | BTA Round (Conv/Best) | BTA P / R / F1 | BMCTA (%) | BMCTA Round (Conv/Best) | BTA Loss | "
+        f"Global Acc (%) | Global Round (Conv/Best) | Global P / R / F1 | Global Loss | Total Time |"
+    )
+    sep = (
+        f"| :--- |{model_sep}{param_sep}{opt_sep}{aug_sep} :--- | :--- | "
+        f":---: | :---: | :---: | :---: | :---: | :---: | "
+        f":---: | :---: | :---: | :---: | :---: |"
+    )
+    lines.extend([
+        "---",
+        "## 2. Full Simulation Results Matrix",
+        "",
+        header,
+        sep,
+    ])
+    for _, row in df_summary.iterrows():
+        model_col = f"`{row['model']}` | " if has_model else ""
+        if has_params:
+            p_cnt = f"{int(row['total_parameters']):,}" if pd.notna(row.get("total_parameters")) else "N/A"
+            w_sz = f"{row['weight_size_kb']:.1f} KB" if pd.notna(row.get("weight_size_kb")) else "N/A"
+            param_col = f"{p_cnt} | {w_sz} | "
+        else:
+            param_col = ""
+        opt_col = f"`{row['optimizer']}` | " if has_opt else ""
+        aug_col = f"{'Yes' if row.get('augment', True) else 'No'} | " if has_aug else ""
+
+        bta_val = f"**{row['bta']*100:.2f}%**" if pd.notna(row.get("bta")) else "N/A"
+        bta_rnd_col = _fmt_conv_best_md(row.get("bta_conv_round"), row.get("bta_round"))
+        bta_prf_col = _fmt_prf_md(row.get("bta_precision"), row.get("bta_recall"), row.get("bta_f1_score"))
+        bmcta_val = f"**{row['bmcta']*100:.2f}%**" if pd.notna(row.get("bmcta")) else "N/A"
+        bmcta_rnd_col = _fmt_conv_best_md(row.get("bmcta_conv_round"), row.get("bmcta_round"))
+        bta_loss_val = f"{row['bta_loss']:.4f}" if pd.notna(row.get("bta_loss")) else "N/A"
+
+        g_acc_val = f"**{row['best_global_accuracy']*100:.2f}%**" if pd.notna(row.get("best_global_accuracy")) else "N/A"
+        g_rnd_col = _fmt_conv_best_md(row.get("global_conv_round"), row.get("best_global_accuracy_round"))
+        g_prf_col = _fmt_prf_md(row.get("best_global_precision"), row.get("best_global_recall"), row.get("best_global_f1_score"))
+        g_loss_val = f"{row['best_global_loss']:.4f}" if pd.notna(row.get("best_global_loss")) else "N/A"
+
+        lines.append(
+            f"| **{row['dataset']}** | {model_col}{param_col}{opt_col}{aug_col}"
+            f"**{row['strategy'].upper()}** | `{row['partition_mode']}` | "
+            f"{bta_val} | {bta_rnd_col} | {bta_prf_col} | {bmcta_val} | {bmcta_rnd_col} | {bta_loss_val} | "
+            f"{g_acc_val} | {g_rnd_col} | {g_prf_col} | {g_loss_val} | {row['total_time_seconds']:.1f}s |"
+        )
 
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
@@ -1308,6 +1377,7 @@ def main():
     parser.add_argument("--num_workers", type=int, default=None)
     parser.add_argument("--client_cpu_threads", type=int, default=None)
     parser.add_argument("--server_eval", dest="server_eval", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--server_eval_every", type=int, default=None, help="Run server_eval every N rounds (final round always evaluated)")
     parser.add_argument("--local_test", dest="local_test", action=argparse.BooleanOptionalAction, default=None, help="Partition test set across clients and track BMCTA/BTA")
     parser.add_argument(
         "--model",
@@ -1405,6 +1475,10 @@ def main():
     early_stop_patience = args.early_stop_patience if args.early_stop_patience is not None else cfg.get("early_stop_patience", 0)
     early_stop_metric = args.early_stop_metric if args.early_stop_metric is not None else cfg.get("early_stop_metric", "accuracy")
     server_eval = args.server_eval if args.server_eval is not None else cfg.get("server_eval", True)
+    server_eval_every = max(
+        1,
+        int(args.server_eval_every if args.server_eval_every is not None else cfg.get("server_eval_every", 1)),
+    )
     local_test = args.local_test if args.local_test is not None else cfg.get("local_test", False)
     device_type = cfg.get("device_type", "pc")
     save_client_metrics = cfg.get("save_client_metrics", True)
@@ -1480,6 +1554,7 @@ def main():
     print(f"  Rounds per Run   : {rounds}")
     print(f"  Local Epochs     : {local_epochs}")
     print(f"  Local Test Eval  : {'Enabled (BMCTA/BTA tracking)' if local_test else 'Disabled (Global Test)'}")
+    print(f"  Server Eval      : {'Enabled' if server_eval else 'Disabled'}" + (f" (every {server_eval_every} rounds)" if server_eval and server_eval_every > 1 else ""))
     print(f"  Client Module    : {client_module} ({'Parallel Execution' if client_module == 'client.client' else 'Sequential GPU Lock'})")
     print(f"  Timeout per Run  : {timeout_desc}")
     print(f"  Datasets         : {datasets}")
@@ -1553,6 +1628,7 @@ def main():
                     early_stop_patience=early_stop_patience,
                     early_stop_metric=early_stop_metric,
                     server_eval=server_eval,
+                    server_eval_every=server_eval_every,
                     local_test=local_test,
                     model=model,
                     seed=seed,
@@ -1629,9 +1705,17 @@ def main():
                 plot_accuracy_curves(d_hist, d, partitions, base_output_dir / f"{d}_compare_accuracy_curves.png")
                 plot_loss_curves(d_hist, d, partitions, base_output_dir / f"{d}_compare_loss_curves.png")
             if not d_summ.empty:
-                plot_accuracy_barchart(d_summ, d, strategies, partitions, base_output_dir / f"{d}_compare_accuracy_barchart.png")
+                has_bta_col = "bta" in d_summ.columns and d_summ["bta"].notna().any()
+                has_gl_col = "best_global_accuracy" in d_summ.columns and d_summ["best_global_accuracy"].notna().any()
+                if has_bta_col:
+                    plot_accuracy_barchart(d_summ, d, strategies, partitions, base_output_dir / f"{d}_compare_accuracy_barchart.png", metric_col="bta", metric_label="Client BTA")
+                    plot_accuracy_heatmap(d_summ, d, strategies, partitions, base_output_dir / f"{d}_compare_accuracy_heatmap.png", metric_col="bta", metric_label="Client BTA")
+                if has_gl_col:
+                    bar_name = f"{d}_compare_global_accuracy_barchart.png" if has_bta_col else f"{d}_compare_accuracy_barchart.png"
+                    hm_name = f"{d}_compare_global_accuracy_heatmap.png" if has_bta_col else f"{d}_compare_accuracy_heatmap.png"
+                    plot_accuracy_barchart(d_summ, d, strategies, partitions, base_output_dir / bar_name, metric_col="best_global_accuracy", metric_label="Server Global Accuracy")
+                    plot_accuracy_heatmap(d_summ, d, strategies, partitions, base_output_dir / hm_name, metric_col="best_global_accuracy", metric_label="Server Global Accuracy")
                 plot_runtime_barchart(d_summ, d, strategies, partitions, base_output_dir / f"{d}_compare_runtime_barchart.png")
-                plot_accuracy_heatmap(d_summ, d, strategies, partitions, base_output_dir / f"{d}_compare_accuracy_heatmap.png")
     else:
         print("  [Notice] No rounds history available to plot (runs may have timed out or failed before completing).")
 

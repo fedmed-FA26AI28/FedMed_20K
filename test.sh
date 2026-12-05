@@ -4,33 +4,58 @@
 # ==============================================================================
 # Quick Configuration Options:
 # ------------------------------------------------------------------------------
-# 1. Edit the variables directly below in this file (lines 53-153)
-# 2. Or pass as positional CLI arguments when invoking:
-#      ./test.sh "<strategy1>..." <model> "<dataset1>..." [partitions] [custom_base_name] [--img_size <28|64|128|224>]
+# 1. Edit the defaults in configs/simulation.yaml (single source of truth), or override via CLI/env:
+# 2. Pass as positional CLI arguments and/or flags when invoking:
+#      ./test.sh "<strategy1>..." <model> "<dataset1>..." [partitions] [custom_base_name] [--img_size <28|64|128|224>] [--batch_size <N>] [--server_eval_every <N>] [--config <path>]
 #      e.g.: ./test.sh fedavg baseline organamnist
 #      e.g.: ./test.sh fedavg baseline organamnist dirichlet
 #      e.g.: ./test.sh fedavg baseline organamnist dirichlet_0.3
 #      e.g.: ./test.sh fedavg baseline organamnist "practical dirichlet_0.3"
 #      e.g.: ./test.sh "fedavg fedprox" baseline "organamnist pathmnist" dirichlet
 #      e.g.: ./test.sh fedbns baseline_bn organamnist,pathmnist practical
-#      e.g.: ./test.sh fedbns mobilenet_v3_small pathmnist practical --img_size 64
-#      e.g.: ./test.sh fedbns mobilenet_v3_small bloodmnist dirichlet_0.3 --img_size 224
+#      e.g.: ./test.sh fedbns mobilenet_v3_small pathmnist practical --img_size 64 --batch_size 64
+#      e.g.: ./test.sh fedbns mobilenet_v3_small bloodmnist dirichlet_0.3 --img_size 128 --batch_size 64 --server_eval_every 2
 # 3. Or pass via environment variables:
 #      PARTITION=dirichlet ./test.sh
-#      IMG_SIZE=224 ./test.sh fedbns mobilenet_v3_small pathmnist practical
+#      IMG_SIZE=128 BATCH_SIZE=64 ./test.sh fedbns mobilenet_v3_small pathmnist practical
 #      PARTITIONS="practical dirichlet_0.3" STRATEGIES="fedavg fedprox" ./test.sh
 # ==============================================================================
 
 set -eo pipefail
 
 # ─── QUICK CHANGE PARAMETERS ──────────────────────────────────────────────────
-# Default values can be edited here, or overridden via CLI arguments:
+# Defaults are loaded from configs/simulation.yaml, then overridden by env vars or CLI flags.
 
-# Parse optional --img_size / --image_size flag anywhere in arguments while preserving positional $1..$5
+# Resolve Python interpreter for YAML loading & simulation execution
+if command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+else
+    echo "Error: Neither 'python' nor 'python3' was found in PATH." >&2
+    exit 1
+fi
+
+# Parse optional flags anywhere in arguments while preserving positional $1..$5
+CONFIG_FILE_CLI=""
 IMG_SIZE_CLI=""
+BATCH_SIZE_CLI=""
+SERVER_EVAL_EVERY_CLI=""
 POSITIONAL=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --config)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: $1 requires a file path." >&2
+                exit 1
+            fi
+            CONFIG_FILE_CLI="$2"
+            shift 2
+            ;;
+        --config=*)
+            CONFIG_FILE_CLI="${1#*=}"
+            shift
+            ;;
         --img_size|--image_size|--img-size)
             if [[ $# -lt 2 ]]; then
                 echo "Error: $1 requires a value (28, 64, 128, or 224)." >&2
@@ -43,6 +68,30 @@ while [[ $# -gt 0 ]]; do
             IMG_SIZE_CLI="${1#*=}"
             shift
             ;;
+        --batch_size|--batch-size)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: $1 requires a positive integer." >&2
+                exit 1
+            fi
+            BATCH_SIZE_CLI="$2"
+            shift 2
+            ;;
+        --batch_size=*|--batch-size=*)
+            BATCH_SIZE_CLI="${1#*=}"
+            shift
+            ;;
+        --server_eval_every|--server-eval-every)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: $1 requires a positive integer." >&2
+                exit 1
+            fi
+            SERVER_EVAL_EVERY_CLI="$2"
+            shift 2
+            ;;
+        --server_eval_every=*|--server-eval-every=*)
+            SERVER_EVAL_EVERY_CLI="${1#*=}"
+            shift
+            ;;
         *)
             POSITIONAL+=("$1")
             shift
@@ -50,9 +99,61 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Strategies: edit DEFAULT_STRATEGIES below or pass via CLI $1 / env STRATEGIES / env STRATEGY.
-# Supports space-separated ("fedavg fedprox") or comma-separated ("fedavg,fedprox"):
-DEFAULT_STRATEGIES=(fedavg)
+CONFIG_FILE="${CONFIG_FILE_CLI:-${CONFIG_FILE:-configs/simulation.yaml}}"
+
+# Load default parameters from YAML config (single source of truth)
+eval "$("$PYTHON_BIN" - "$CONFIG_FILE" <<'PYEOF'
+import os, shlex, sys
+cfg_path = sys.argv[1]
+cfg = {}
+if os.path.exists(cfg_path):
+    try:
+        import yaml
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+    except Exception as exc:
+        print(f"echo {shlex.quote(f'[Warning] Failed to parse {cfg_path}: {exc}')} >&2")
+
+def as_list_str(val, default):
+    if val is None:
+        return default
+    if isinstance(val, (list, tuple)):
+        return " ".join(str(x) for x in val)
+    return str(val)
+
+def as_bool_str(val, default="true"):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return "true" if str(val).strip().lower() in ("1", "true", "yes", "on") else "false"
+
+pairs = {
+    "CFG_IMG_SIZE": str(cfg.get("img_size", cfg.get("image_size", 28))),
+    "CFG_ROUNDS": str(cfg.get("rounds", cfg.get("fl_rounds", 80))),
+    "CFG_BATCH_SIZE": str(cfg.get("batch_size", 256)),
+    "CFG_LR": str(cfg.get("learning_rate", cfg.get("lr", 0.01))),
+    "CFG_MOMENTUM": str(cfg.get("momentum", 0.9)),
+    "CFG_WEIGHT_DECAY": str(cfg.get("weight_decay", 0.0001)),
+    "CFG_OPTIMIZER": str(cfg.get("optimizer", "sgd")),
+    "CFG_LR_MODE": str(cfg.get("lr_mode", "fixed")),
+    "CFG_TIMEOUT": str(cfg.get("timeout_per_run", 0) or 0),
+    "CFG_MODEL": str(cfg.get("model", "baseline_bn")),
+    "CFG_DATASETS": as_list_str(cfg.get("datasets", cfg.get("dataset")), "bloodmnist"),
+    "CFG_PARTITIONS": as_list_str(cfg.get("partitions", cfg.get("partition")), "practical"),
+    "CFG_STRATEGIES": as_list_str(cfg.get("strategies", cfg.get("strategy")), "fedavg"),
+    "CFG_LOCAL_TEST": as_bool_str(cfg.get("local_test"), "true"),
+    "CFG_SERVER_EVAL": as_bool_str(cfg.get("server_eval"), "true"),
+    "CFG_SERVER_EVAL_EVERY": str(cfg.get("server_eval_every", 1) or 1),
+    "CFG_PROXIMAL_MU": str(cfg.get("proximal_mu", "")) if cfg.get("proximal_mu") is not None else "",
+}
+for k, v in pairs.items():
+    print(f"{k}={shlex.quote(v)}")
+PYEOF
+)"
+
+# Strategies: CLI $1 / env STRATEGIES / simulation.yaml strategies
+read -r -a DEFAULT_STRATEGIES <<< "${CFG_STRATEGIES:-fedavg}"
 
 RAW_STRATEGIES="${POSITIONAL[0]:-${STRATEGIES:-${STRATEGY:-}}}"
 if [ -n "$RAW_STRATEGIES" ]; then
@@ -64,11 +165,10 @@ fi
 
 TOTAL_STRATEGIES=${#STRATEGIES[@]}
 
-MODEL="${POSITIONAL[1]:-${MODEL:-baseline_bn}}"  # baseline | baseline_bn | mobilenet_v3_small
+MODEL="${POSITIONAL[1]:-${MODEL:-${CFG_MODEL:-baseline_bn}}}"  # baseline | baseline_bn | mobilenet_v3_small
 
-# Datasets: edit DEFAULT_DATASETS below or pass via CLI $3 / env DATASETS / env DATASET.
-# Supports space-separated ("organamnist pathmnist") or comma-separated ("organamnist,pathmnist"):
-DEFAULT_DATASETS=(organamnist)
+# Datasets: CLI $3 / env DATASETS / simulation.yaml datasets
+read -r -a DEFAULT_DATASETS <<< "${CFG_DATASETS:-bloodmnist}"
 
 RAW_DATASETS="${POSITIONAL[2]:-${DATASETS:-${DATASET:-}}}"
 if [ -n "$RAW_DATASETS" ]; then
@@ -80,15 +180,14 @@ fi
 
 TOTAL_DATASETS=${#DATASETS[@]}
 
-# Partitions: edit DEFAULT_PARTITIONS below or pass via CLI $4 / env PARTITIONS / env PARTITION.
+# Partitions: CLI $4 / env PARTITIONS / simulation.yaml partitions
 # Supported options:
 #   - 'practical'     : Clinical institution imbalance (FedSLD ISBI 2022)
 #   - 'pathological'  : Class-subset non-IID
 #   - 'dirichlet'     : Dirichlet non-IID (defaults to dirichlet_0.3)
 #   - 'dirichlet_0.3' : Dirichlet with alpha=0.3
 #   - 'dirichlet_0.1' : Dirichlet with alpha=0.1
-# Can be single or multiple: e.g. (practical) or (dirichlet_0.3) or (practical dirichlet_0.3)
-DEFAULT_PARTITIONS=(practical)
+read -r -a DEFAULT_PARTITIONS <<< "${CFG_PARTITIONS:-practical}"
 
 # Smart detection of CLI $4 and $5 between Partitions and Custom Base Name:
 ARG4="${POSITIONAL[3]:-}"
@@ -136,17 +235,20 @@ done
 
 TOTAL_PARTITIONS=${#PARTITIONS[@]}
 
-# Training Hyperparameters (can also be overridden via environment variables):
-IMG_SIZE="${IMG_SIZE_CLI:-${IMG_SIZE:-28}}"
-ROUNDS="${ROUNDS:-80}"
-BATCH_SIZE="${BATCH_SIZE:-256}"
-LR="${LR:-0.01}"
-MOMENTUM="${MOMENTUM:-0.9}"
-WEIGHT_DECAY="${WEIGHT_DECAY:-1e-4}"
-OPTIMIZER="${OPTIMIZER:-sgd}"
-LR_MODE="${LR_MODE:-fixed}"
-TIMEOUT="${TIMEOUT:-0}"
-PROXIMAL_MU="${PROXIMAL_MU:-}"
+# Training Hyperparameters (CLI flag > environment variable > configs/simulation.yaml):
+IMG_SIZE="${IMG_SIZE_CLI:-${IMG_SIZE:-${CFG_IMG_SIZE:-28}}}"
+ROUNDS="${ROUNDS:-${CFG_ROUNDS:-80}}"
+BATCH_SIZE="${BATCH_SIZE_CLI:-${BATCH_SIZE:-${CFG_BATCH_SIZE:-256}}}"
+LR="${LR:-${CFG_LR:-0.01}}"
+MOMENTUM="${MOMENTUM:-${CFG_MOMENTUM:-0.9}}"
+WEIGHT_DECAY="${WEIGHT_DECAY:-${CFG_WEIGHT_DECAY:-0.0001}}"
+OPTIMIZER="${OPTIMIZER:-${CFG_OPTIMIZER:-sgd}}"
+LR_MODE="${LR_MODE:-${CFG_LR_MODE:-fixed}}"
+TIMEOUT="${TIMEOUT:-${CFG_TIMEOUT:-0}}"
+PROXIMAL_MU="${PROXIMAL_MU:-${CFG_PROXIMAL_MU:-}}"
+LOCAL_TEST="${LOCAL_TEST:-${CFG_LOCAL_TEST:-true}}"
+SERVER_EVAL="${SERVER_EVAL:-${CFG_SERVER_EVAL:-true}}"
+SERVER_EVAL_EVERY="${SERVER_EVAL_EVERY_CLI:-${SERVER_EVAL_EVERY:-${CFG_SERVER_EVAL_EVERY:-1}}}"
 
 # List of random seeds for the sequential runs (default: 3 runs per config)
 SEEDS=(42 43 44)
@@ -180,6 +282,7 @@ trap 'echo -e "\n[Interrupted] Killing background workers..."; cleanup_between_r
 echo "=================================================================="
 echo "  FedMedAI Automated Benchmark Suite Starting"
 echo "=================================================================="
+echo "  Config        : $CONFIG_FILE"
 echo "  Strategies    : ${STRATEGIES[*]} ($TOTAL_STRATEGIES strategy/strategies)"
 echo "  Model         : $MODEL"
 echo "  Datasets      : ${DATASETS[*]} ($TOTAL_DATASETS dataset(s), ${IMG_SIZE}x${IMG_SIZE})"
@@ -187,6 +290,7 @@ echo "  Partitions    : ${PARTITIONS[*]} ($TOTAL_PARTITIONS partition(s))"
 echo "  Runs/Config   : $RUNS_PER_CONFIG (Seeds: ${SEEDS[*]})"
 echo "  Total Runs    : $TOTAL_ALL_RUNS total sequential FL experiments"
 echo "  Rounds        : $ROUNDS | Batch Size: $BATCH_SIZE | LR: $LR ($OPTIMIZER, WD: $WEIGHT_DECAY)"
+echo "  Eval Config   : local_test=$LOCAL_TEST | server_eval=$SERVER_EVAL (every $SERVER_EVAL_EVERY rounds)"
 echo "  Mode          : $LR_MODE"
 echo "=================================================================="
 
@@ -249,8 +353,19 @@ for d_idx in "${!DATASETS[@]}"; do
 
                 EXTRA_ARGS=()
                 [ -n "$PROXIMAL_MU" ] && EXTRA_ARGS+=(--proximal_mu "$PROXIMAL_MU")
+                if [ "$LOCAL_TEST" = "true" ]; then
+                    EXTRA_ARGS+=(--local_test)
+                else
+                    EXTRA_ARGS+=(--no-local_test)
+                fi
+                if [ "$SERVER_EVAL" = "true" ]; then
+                    EXTRA_ARGS+=(--server_eval --server_eval_every "$SERVER_EVAL_EVERY")
+                else
+                    EXTRA_ARGS+=(--no-server_eval)
+                fi
 
-                python -u -m experiments.run_simulation \
+                "$PYTHON_BIN" -u -m experiments.run_simulation \
+                    --config "$CONFIG_FILE" \
                     --rounds "$ROUNDS" \
                     --lr_mode "$LR_MODE" \
                     --strategies "$CURRENT_STRATEGY" \
@@ -258,7 +373,6 @@ for d_idx in "${!DATASETS[@]}"; do
                     --batch_size "$BATCH_SIZE" \
                     --datasets "$CURRENT_DATASET" \
                     --img_size "$IMG_SIZE" \
-                    --local_test \
                     --model "$MODEL" \
                     --optimizer "$OPTIMIZER" \
                     --learning_rate "$LR" \

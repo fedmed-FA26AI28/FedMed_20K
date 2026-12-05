@@ -513,7 +513,7 @@ def _local_train(
     }
     if grad_accum is not None:
         metrics_out["grad_accum"] = [
-            (accum / max(1, total_steps)).cpu().numpy().astype(np.float64)
+            (accum / max(1, total_steps)).cpu().numpy().astype(np.float32)
             for accum in grad_accum
         ]
     return metrics_out
@@ -1056,7 +1056,7 @@ class FedMedAIClient(fl.client.NumPyClient):
                     if len(ckpt_cv) == len(expected_shapes) and all(
                         np.asarray(a).shape == s for a, s in zip(ckpt_cv, expected_shapes)
                     ):
-                        self.client_control_variate = [np.array(a, copy=True) for a in ckpt_cv]
+                        self.client_control_variate = [np.asarray(a, dtype=np.float32).copy() for a in ckpt_cv]
 
                 # Restore LR / scheduler settings and optimizer state
                 if ckpt.get("lr_patience") is not None:
@@ -1244,10 +1244,10 @@ class FedMedAIClient(fl.client.NumPyClient):
         if is_scaffold:
             if len(parameters) == 2 * num_model_layers:
                 initial_weights = parameters[:num_model_layers]
-                server_c = parameters[num_model_layers:]
+                server_c = [np.asarray(a, dtype=np.float32) for a in parameters[num_model_layers:]]
             else:
                 initial_weights = parameters
-                server_c = [np.zeros_like(p) for p in initial_weights]
+                server_c = [np.zeros_like(p, dtype=np.float32) for p in initial_weights]
 
             if is_fedbn:
                 set_parameters_fedbn(self.model, initial_weights)
@@ -1255,7 +1255,7 @@ class FedMedAIClient(fl.client.NumPyClient):
                 set_parameters(self.model, initial_weights)
 
             if self.client_control_variate is None:
-                self.client_control_variate = [np.zeros_like(p) for p in initial_weights]
+                self.client_control_variate = [np.zeros_like(p, dtype=np.float32) for p in initial_weights]
 
             # Construct drift correction terms (server_c - client_c) for trainable parameters
             sd_keys = list(self.model.state_dict().keys())
@@ -1438,19 +1438,26 @@ class FedMedAIClient(fl.client.NumPyClient):
                     is_bn = is_fedbn and is_bn_key(self.model, k)
                     if not is_bn:
                         if grad_avg is not None and trainable_idx < len(grad_avg):
-                            c_i_new = grad_avg[trainable_idx]
-                            d_c = c_i_new - self.client_control_variate[idx]
+                            c_i_new = np.asarray(grad_avg[trainable_idx], dtype=np.float32)
+                            d_c = (
+                                c_i_new - np.asarray(self.client_control_variate[idx], dtype=np.float32)
+                            ).astype(np.float32, copy=False)
                         else:
                             lr = float(self.optimizer.param_groups[0]["lr"])
-                            d_c = (1.0 / (K * lr)) * (initial_weights[idx] - updated_model_params[idx]) - server_c[idx]
-                            c_i_new = self.client_control_variate[idx] + d_c
+                            d_c_f64 = (1.0 / (K * lr)) * (
+                                initial_weights[idx].astype(np.float64) - updated_model_params[idx].astype(np.float64)
+                            ) - np.asarray(server_c[idx], dtype=np.float64)
+                            d_c = d_c_f64.astype(np.float32)
+                            c_i_new = (
+                                np.asarray(self.client_control_variate[idx], dtype=np.float64) + d_c_f64
+                            ).astype(np.float32)
                     else:
-                        d_c = np.zeros_like(updated_model_params[idx], dtype=np.float64)
-                        c_i_new = np.zeros_like(updated_model_params[idx], dtype=np.float64)
+                        d_c = np.zeros_like(updated_model_params[idx], dtype=np.float32)
+                        c_i_new = np.zeros_like(updated_model_params[idx], dtype=np.float32)
                     trainable_idx += 1
                 else:
-                    d_c = np.zeros_like(updated_model_params[idx], dtype=np.float64)
-                    c_i_new = np.zeros_like(updated_model_params[idx], dtype=np.float64)
+                    d_c = np.zeros_like(updated_model_params[idx], dtype=np.float32)
+                    c_i_new = np.zeros_like(updated_model_params[idx], dtype=np.float32)
                 delta_c.append(d_c)
                 new_client_c.append(c_i_new)
 
@@ -1549,6 +1556,9 @@ class FedMedAIClient(fl.client.NumPyClient):
             "train_loss": float(metrics["train_loss"]),
             "train_accuracy": float(metrics["train_accuracy"]),
             "round_time": float(training_time),
+            "training_time": float(training_time),
+            "local_epochs": int(local_epochs),
+            "epochs_run": int(train_metrics["epochs_run"]),
             "epoch_time_avg": float(metrics["epoch_time_avg"]),
             "ping_ms": float(ping_ms) if ping_ms is not None else -1.0,
             "weight_size_kb": float(weight_size_kb),
@@ -1831,8 +1841,8 @@ class FedMedAIClient(fl.client.NumPyClient):
         total_loss = 0.0
         correct = 0
         total = 0
-        all_labels = [] if is_fedbn_eval else None
-        all_predictions = [] if is_fedbn_eval else None
+        all_labels = []
+        all_predictions = []
 
         with torch.no_grad():
             for images, labels in self.test_loader:
@@ -1844,9 +1854,8 @@ class FedMedAIClient(fl.client.NumPyClient):
                 _, predicted = torch.max(outputs.data, 1)
                 total += labels.size(0)
                 correct += (predicted == labels).sum().item()
-                if is_fedbn_eval:
-                    all_labels.append(labels.detach().cpu().numpy())
-                    all_predictions.append(predicted.detach().cpu().numpy())
+                all_labels.append(labels.detach().cpu().numpy())
+                all_predictions.append(predicted.detach().cpu().numpy())
 
         if total == 0:
             # A Dirichlet split can give a training client no local test images.
@@ -1903,7 +1912,7 @@ class FedMedAIClient(fl.client.NumPyClient):
             "num_samples": int(len(self.train_loader.dataset)),
             "class_counts_json": json.dumps(self._class_counts_dict),
         }
-        if is_fedbn_eval and all_labels:
+        if all_labels:
             labels_np = np.concatenate(all_labels).astype(np.int64, copy=False)
             preds_np = np.concatenate(all_predictions).astype(np.int64, copy=False)
             num_cls = int(self.num_classes)

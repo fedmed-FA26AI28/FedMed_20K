@@ -36,9 +36,8 @@ from flwr.common import (
 from flwr.common.logger import log
 from flwr.server.client_proxy import ClientProxy
 
-from algorithms.base import FedStrategyBase
+from algorithms.base import FedStrategyBase, _accumulate_eval_confusion_matrix
 from algorithms.fedbn import (
-    _accumulate_eval_confusion_matrix,
     _cache_client_bn_states,
     _default_fedbn_eval_metrics_aggregation,
 )
@@ -110,7 +109,7 @@ def _fedbn_scaffold_aggregate(
             delta_c_i = arrays[num_layers:]
         else:
             y_i = arrays
-            delta_c_i = [np.zeros_like(a, dtype=np.float64) for a in arrays]
+            delta_c_i = [np.zeros_like(a, dtype=np.float32) for a in arrays]
 
         client_models.append(y_i)
         client_delta_cs.append(delta_c_i)
@@ -158,7 +157,7 @@ def _fedbn_scaffold_aggregate(
         old_c = np.asarray(server_control_variate[l_idx], dtype=np.float64)
         if is_bn:
             # BatchNorm layers remain zero-drift to protect local domain adaptation
-            new_server_c.append(np.zeros_like(old_c, dtype=np.float64))
+            new_server_c.append(np.zeros_like(old_c, dtype=np.float32))
         else:
             sum_delta = sum(
                 np.asarray(c_dc[l_idx], dtype=np.float64)
@@ -167,15 +166,15 @@ def _fedbn_scaffold_aggregate(
             )
             c_l_new = old_c + (1.0 / n_clients) * sum_delta
             if np.isnan(c_l_new).any() or np.isinf(c_l_new).any():
-                new_server_c.append(old_c)
+                new_server_c.append(old_c.astype(np.float32))
             else:
                 # Clip extreme control variate norm to prevent runaway drift
                 c_norm_layer = float(np.linalg.norm(c_l_new))
                 if c_norm_layer > 5.0:
                     c_l_new = c_l_new * (5.0 / c_norm_layer)
-                new_server_c.append(c_l_new)
+                new_server_c.append(c_l_new.astype(np.float32))
 
-    c_norm = float(np.sqrt(sum(np.sum(arr ** 2) for arr in new_server_c)))
+    c_norm = float(np.sqrt(sum(np.sum(arr.astype(np.float64) ** 2) for arr in new_server_c)))
 
     stats = {
         "server_c_norm": float(c_norm),
@@ -245,7 +244,7 @@ class FedBNSStrategy(FedStrategyBase):
         initial_ndarrays = get_parameters(model)
         self.num_layers = len(initial_ndarrays)
         self.server_control_variate: List[np.ndarray] = [
-            np.zeros_like(arr, dtype=np.float64) for arr in initial_ndarrays
+            np.zeros_like(arr, dtype=np.float32) for arr in initial_ndarrays
         ]
         self._current_global_params: Optional[List[np.ndarray]] = None
 
@@ -271,10 +270,11 @@ class FedBNSStrategy(FedStrategyBase):
 
         if len(self.server_control_variate) != self.num_layers:
             self.server_control_variate = [
-                np.zeros_like(p, dtype=np.float64) for p in model_ndarrays
+                np.zeros_like(p, dtype=np.float32) for p in model_ndarrays
             ]
 
-        combined_ndarrays = model_ndarrays + self.server_control_variate
+        server_c_send = [np.asarray(a, dtype=np.float32) for a in self.server_control_variate]
+        combined_ndarrays = model_ndarrays + server_c_send
         combined_parameters = ndarrays_to_parameters(combined_ndarrays)
 
         fit_ins_list = super(FedStrategyBase, self).configure_fit(
@@ -414,32 +414,6 @@ class FedBNSStrategy(FedStrategyBase):
             for cid, bn_sd in self._latest_client_bn_states.items()
         }
 
-    def aggregate_evaluate(
-        self,
-        server_round: int,
-        results: List[Tuple[ClientProxy, Any]],
-        failures: List[Union[Tuple[ClientProxy, Any], BaseException]],
-    ) -> Tuple[Optional[float], Dict[str, Scalar]]:
-        """Aggregate client evaluations and accumulate global confusion matrix for P/R/F1."""
-        prev_bta = self.recorder.bta
-        prev_bta_round = self.recorder.bta_round
-
-        loss_aggregated, metrics_aggregated = super().aggregate_evaluate(
-            server_round, results, failures
-        )
-
-        metrics_aggregated = _accumulate_eval_confusion_matrix(
-            recorder=self.recorder,
-            results=results,
-            server_round=server_round,
-            prev_bta=prev_bta,
-            prev_bta_round=prev_bta_round,
-            metrics_aggregated=metrics_aggregated,
-            strategy_tag="FedBNS",
-        )
-
-        return loss_aggregated, metrics_aggregated
-
     def configure_evaluate(
         self, server_round: int, parameters: Parameters, client_manager
     ):
@@ -469,7 +443,7 @@ class FedBNSStrategy(FedStrategyBase):
         summary["num_non_bn_layers_aggregated"] = self.num_non_bn_layers
         summary["multi_bn_enabled"] = bool(self.multi_bn_enabled)
         summary["server_c_norm"] = float(
-            np.sqrt(sum(np.sum(arr ** 2) for arr in self.server_control_variate))
+            np.sqrt(sum(np.sum(arr.astype(np.float64) ** 2) for arr in self.server_control_variate))
         )
         return summary
 
@@ -482,7 +456,7 @@ class FedBNSStrategy(FedStrategyBase):
         extra_metadata["num_bn_layers_local"] = self.num_bn_layers
         extra_metadata["num_non_bn_layers_aggregated"] = self.num_non_bn_layers
         extra_metadata["server_c_norm"] = float(
-            np.sqrt(sum(np.sum(arr ** 2) for arr in self.server_control_variate))
+            np.sqrt(sum(np.sum(arr.astype(np.float64) ** 2) for arr in self.server_control_variate))
         )
         return super().save_artifacts(save_dir=save_dir, extra_metadata=extra_metadata)
 
