@@ -33,6 +33,7 @@ DEFAULT_DATASETS=(pathmnist)
 RAW_MODELS="${MODELS:-${MODEL:-}}"
 RAW_DATASETS="${DATASETS:-${DATASET:-}}"
 CUSTOM_BASE_NAME="${BASE_NAME:-}"
+IMG_SIZE_CLI=""
 
 is_dataset_like() {
     local val
@@ -63,12 +64,12 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: $1 requires a value (28, 64, 128, or 224)." >&2
                 exit 1
             fi
-            IMG_SIZE="$2"
+            IMG_SIZE_CLI="$2"
             shift 2
             ;;
         --img_size=*|--image_size=*|--img-size=*)
-            IMG_SIZE="${1#*=}"
-            if [[ -z "$IMG_SIZE" ]]; then
+            IMG_SIZE_CLI="${1#*=}"
+            if [[ -z "$IMG_SIZE_CLI" ]]; then
                 echo "Error: ${1%%=*} requires a value (28, 64, 128, or 224)." >&2
                 exit 1
             fi
@@ -107,7 +108,7 @@ while [[ $# -gt 0 ]]; do
             echo "Options:"
             echo "  -m, --model <name>       Model architecture (baseline_bn, baseline, mobilenet_v3_small)"
             echo "  -d, --dataset <name>     Dataset name (pathmnist, bloodmnist, organamnist)"
-            echo "      --img_size <int>     Image resolution: 28, 64, 128, 224 (default: 28)"
+            echo "      --img_size <int>     Image resolution: 28, 64, 128, 224 (default: from config or 28)"
             echo "  -e, --epochs <int>       Number of training epochs (default: 400)"
             echo "  -b, --batch_size <int>   Batch size (default: 256)"
             echo "      --optimizer <name>   Optimizer: sgd, adam, adamw (default: sgd)"
@@ -181,9 +182,48 @@ else
 fi
 TOTAL_DATASETS=${#DATASETS[@]}
 
+# Python executable resolution
+if [ -n "${PYTHON:-}" ]; then
+    PYTHON="$PYTHON"
+elif command -v python >/dev/null 2>&1; then
+    PYTHON="python"
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON="python3"
+else
+    echo "Error: Neither 'python' nor 'python3' was found in PATH." >&2
+    exit 1
+fi
+
 # Centralized Training Hyperparameters (Identical to configs/experiment.yaml, except epochs=400)
 CONFIG_FILE="${CONFIG_FILE:-${CONFIG:-configs/experiment.yaml}}"
-IMG_SIZE="${IMG_SIZE:-28}"
+CFG_IMG_SIZE="$("$PYTHON" - "$CONFIG_FILE" <<'PYEOF'
+import os, sys
+cfg_path = sys.argv[1]
+val = 28
+if os.path.exists(cfg_path):
+    try:
+        import yaml
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        cen = cfg.get("centralized", {})
+        if not isinstance(cen, dict):
+            cen = {}
+        val = cen.get("img_size", cen.get("image_size", cfg.get("img_size", cfg.get("image_size", 28))))
+    except Exception:
+        val = 28
+print(val if val is not None else 28)
+PYEOF
+)"
+IMG_SIZE="${IMG_SIZE_CLI:-${IMG_SIZE:-${CFG_IMG_SIZE:-28}}}"
+IMG_SIZE_NUM="${IMG_SIZE%%[xX×]*}"
+case "$IMG_SIZE_NUM" in
+    28|64|128|224) ;;
+    *)
+        echo "Error: Unsupported image size '$IMG_SIZE'. Expected 28, 64, 128, or 224." >&2
+        exit 1
+        ;;
+esac
+IMG_SIZE_TAG="${IMG_SIZE_NUM}x${IMG_SIZE_NUM}"
 EPOCHS="${EPOCHS:-400}"
 BATCH_SIZE="${BATCH_SIZE:-256}"
 OPTIMIZER="${OPTIMIZER:-sgd}"
@@ -204,9 +244,6 @@ RANDOM_FLIP="${RANDOM_FLIP:-false}"
 SEEDS=(42 43 44 45 46)
 RUNS_PER_CONFIG=${#SEEDS[@]}
 TOTAL_ALL_RUNS=$((TOTAL_MODELS * TOTAL_DATASETS * RUNS_PER_CONFIG))
-
-# Python executable resolution
-PYTHON="${PYTHON:-python}"
 # ──────────────────────────────────────────────────────────────────────────────
 
 # 1. Disable XON/XOFF flow control so accidental Ctrl+S does not freeze SSH terminal
@@ -235,7 +272,7 @@ echo "  FedMedAI Centralized Training Benchmark Suite Starting"
 echo "=================================================================="
 echo "  Config Source : $CONFIG_FILE"
 echo "  Models        : ${MODELS[*]} ($TOTAL_MODELS model(s))"
-echo "  Datasets      : ${DATASETS[*]} ($TOTAL_DATASETS dataset(s), ${IMG_SIZE}x${IMG_SIZE})"
+echo "  Datasets      : ${DATASETS[*]} ($TOTAL_DATASETS dataset(s), ${IMG_SIZE_TAG})"
 echo "  Runs/Config   : $RUNS_PER_CONFIG (Seeds: ${SEEDS[*]})"
 echo "  Total Runs    : $TOTAL_ALL_RUNS total sequential centralized experiments"
 echo "  Epochs        : $EPOCHS | Batch Size: $BATCH_SIZE"
@@ -273,10 +310,10 @@ for m_idx in "${!MODELS[@]}"; do
             if [ "$TOTAL_DATASETS" -eq 1 ] && [ "$TOTAL_MODELS" -eq 1 ]; then
                 BASE_NAME="$CUSTOM_BASE_NAME"
             else
-                BASE_NAME="${CUSTOM_BASE_NAME}_${CURRENT_DATASET}_${CURRENT_MODEL}"
+                BASE_NAME="${CUSTOM_BASE_NAME}_${CURRENT_DATASET}_${IMG_SIZE_TAG}_${CURRENT_MODEL}"
             fi
         else
-            BASE_NAME="${CURRENT_DATASET}_${CURRENT_MODEL}"
+            BASE_NAME="${CURRENT_DATASET}_${IMG_SIZE_TAG}_${CURRENT_MODEL}"
         fi
 
         echo ""
@@ -322,7 +359,7 @@ for m_idx in "${!MODELS[@]}"; do
 
             "$PYTHON" -u -m experiments.train_centralized \
                 --dataset "$CURRENT_DATASET" \
-                --img_size "$IMG_SIZE" \
+                --img_size "$IMG_SIZE_NUM" \
                 --model "$CURRENT_MODEL" \
                 --epochs "$EPOCHS" \
                 --batch_size "$BATCH_SIZE" \
@@ -345,7 +382,7 @@ echo ""
 echo "=================================================================="
 echo "  All $TOTAL_ALL_RUNS Sequential Centralized Experiments Successfully Completed!"
 echo "  Models    : ${MODELS[*]}"
-echo "  Datasets  : ${DATASETS[*]} (${IMG_SIZE}x${IMG_SIZE})"
+echo "  Datasets  : ${DATASETS[*]} (${IMG_SIZE_TAG})"
 echo "  Runs Each : $RUNS_PER_CONFIG"
 echo "  Epochs    : $EPOCHS | Batch Size: $BATCH_SIZE | Optimizer: $OPTIMIZER"
 echo "=================================================================="
@@ -355,7 +392,7 @@ echo "=================================================================="
 echo "  Pushing centralized experiment results to GitHub..."
 echo "=================================================================="
 git add results/centralized/ 2>/dev/null || true
-git commit -m "feat(benchmarks): centralized results for ${DATASETS[*]} (${IMG_SIZE}x${IMG_SIZE}, ${MODELS[*]}, ${TOTAL_ALL_RUNS} runs, epochs=${EPOCHS}, bs=${BATCH_SIZE}, opt=${OPTIMIZER})" || echo "No new changes to commit."
+git commit -m "feat(benchmarks): centralized results for ${DATASETS[*]} (${IMG_SIZE_TAG}, ${MODELS[*]}, ${TOTAL_ALL_RUNS} runs, epochs=${EPOCHS}, bs=${BATCH_SIZE}, opt=${OPTIMIZER})" || echo "No new changes to commit."
 CURRENT_BRANCH=$(git branch --show-current 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
 git pull --rebase origin "$CURRENT_BRANCH" 2>/dev/null || echo "[Warning] Git pull --rebase failed. Please check for conflicts."
 git push origin "$CURRENT_BRANCH" 2>/dev/null || echo "[Warning] Git push failed. Please push manually from the VM."

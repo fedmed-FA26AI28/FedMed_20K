@@ -193,6 +193,9 @@ def plot_summary_card(
         ('Test Samples', f"{dataset_info['test_samples']:,}"),
         ('Num Classes', f"{dataset_info['num_classes']}"),
     ]
+    if dataset_info.get("img_size") is not None:
+        img_sz = dataset_info["img_size"]
+        rows.append(('Image Size', f"{img_sz}x{img_sz}"))
     for i, (lbl, val) in enumerate(rows):
         y = draw_row(ax, y, lbl, val, color_row_a if i % 2 == 0 else color_row_b)
 
@@ -469,6 +472,7 @@ def run_centralized(
         resource_before=resource_usage_before,
         resource_after=resource_usage_after,
         dataset_info={
+            "img_size": resolved_img_size,
             "train_samples": len(train_data),
             "val_samples": len(val_data),
             "test_samples": len(test_data),
@@ -598,7 +602,7 @@ def parse_args():
                         help="Explicit directory path to save centralized artifacts (overrides default results/centralized/<name>).")
     parser.add_argument("--dataset", type=str, default=default_dataset,
                         help=f"Dataset name (e.g. 'bloodmnist', 'pathmnist', 'organamnist') (default: {default_dataset}).")
-    parser.add_argument("--img_size", "--image_size", dest="img_size", type=int, choices=list(SUPPORTED_IMAGE_SIZES), default=default_img_size,
+    parser.add_argument("--img_size", "--image_size", dest="img_size", type=parse_image_size, default=default_img_size,
                         help=f"MedMNIST image resolution (28, 64, 128, 224) (default: {default_img_size}).")
     parser.add_argument("--model", type=str, default=default_model, choices=["baseline", "paper", "classic_cnn", "baseline_bn", "baselinecnn_bn", "classic_bn", "mobilenet_v3_small", "mobilenetv3_small"],
                         help=f"Model architecture (default: {default_model}).")

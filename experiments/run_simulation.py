@@ -41,6 +41,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from datasets.medmnist_code import (
     SUPPORTED_DATASETS,
     SUPPORTED_IMAGE_SIZES,
+    ensure_medmnist_mmap_cache,
     get_medmnist_datasets,
     parse_image_size,
 )
@@ -404,6 +405,17 @@ def run_single_experiment(
     print(f"  Artifact Directory : {run_dir}")
     print(f"{'-'*65}")
 
+    # Pre-extract uncompressed .npy mmap cache once so parallel clients share OS page cache
+    try:
+        ensure_medmnist_mmap_cache(
+            dataset_name=dataset_name,
+            img_size=resolved_img_size,
+            splits=("train", "test"),
+            download=True,
+        )
+    except Exception as cache_exc:
+        print(f"  [Warning] Could not pre-build MedMNIST mmap cache: {cache_exc}")
+
     # Build server command
     server_cmd = [
         python_exe, "-u", "-m", "server.server",
@@ -594,6 +606,7 @@ def run_single_experiment(
                 client_cmd.append("--no-random_flip")
             if not save_client_metrics:
                 client_cmd.append("--no_save_metrics")
+            client_cmd.append("--no-auto_resume")
 
             c_proc = subprocess.Popen(
                 client_cmd,

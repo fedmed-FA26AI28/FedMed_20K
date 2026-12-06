@@ -931,7 +931,7 @@ class FedMedAIClient(fl.client.NumPyClient):
 
     def _save_latest_state(self, server_round: int, strategy: Optional[str] = None) -> Optional[Path]:
         """Persist latest local model weights (including BN layers) and full resume state atomically."""
-        if not self.save_local_metrics:
+        if not self.save_local_metrics or not self.auto_resume:
             return None
         try:
             self.client_dir.mkdir(parents=True, exist_ok=True)
@@ -1534,8 +1534,8 @@ class FedMedAIClient(fl.client.NumPyClient):
 
         if self.save_local_metrics:
             self._save_client_csvs()
-            self._save_client_plots()
-            self._save_latest_state(server_round=server_round, strategy=strategy)
+            if self.auto_resume:
+                self._save_latest_state(server_round=server_round, strategy=strategy)
 
         print(
             f"[Client {self.client_id}] fit done | Round {server_round} | IPv4: {self.device_ipv4} | "
@@ -1652,6 +1652,8 @@ class FedMedAIClient(fl.client.NumPyClient):
         """Generate and save dual-panel loss and accuracy curves (PNG)."""
         if not self.save_local_metrics:
             return
+        fig = None
+        plt = None
         try:
             import tempfile
             os.environ.setdefault("MPLCONFIGDIR", tempfile.gettempdir())
@@ -1761,9 +1763,11 @@ class FedMedAIClient(fl.client.NumPyClient):
             plt.tight_layout()
             out_path = self.client_dir / f"client_{self.client_id}_round_curves.png"
             plt.savefig(out_path, dpi=200, facecolor=fig.get_facecolor(), bbox_inches="tight")
-            plt.close(fig)
         except Exception as e:
             print(f"[Client {self.client_id}] Warning: Could not generate client plots: {e}")
+        finally:
+            if fig is not None and plt is not None:
+                plt.close(fig)
 
     def save_artifacts(self):
         """Export all client artifacts: models, CSV metrics, and training curves plot."""
@@ -1797,14 +1801,15 @@ class FedMedAIClient(fl.client.NumPyClient):
         # 4. Generate and save dual-panel round training curves (no epoch plot on disk)
         self._save_client_plots()
 
-        # 5. Persist latest recoverable state
-        last_rnd = 0
-        if self.round_history:
-            last_rnd = max(last_rnd, int(self.round_history[-1].get("server_round", 0)))
-        if self.eval_history:
-            last_rnd = max(last_rnd, int(self.eval_history[-1].get("server_round", 0)))
-        if last_rnd > 0:
-            self._save_latest_state(server_round=last_rnd, strategy=self.strategy)
+        # 5. Persist latest recoverable state (when auto-resume is enabled)
+        if self.auto_resume:
+            last_rnd = 0
+            if self.round_history:
+                last_rnd = max(last_rnd, int(self.round_history[-1].get("server_round", 0)))
+            if self.eval_history:
+                last_rnd = max(last_rnd, int(self.eval_history[-1].get("server_round", 0)))
+            if last_rnd > 0:
+                self._save_latest_state(server_round=last_rnd, strategy=self.strategy)
 
         plot_path = self.client_dir / f"client_{self.client_id}_round_curves.png"
         print(f"  Client Dir : {self.client_dir}")
@@ -1882,7 +1887,8 @@ class FedMedAIClient(fl.client.NumPyClient):
             "eval_accuracy": float(accuracy),
         })
 
-        if accuracy > self.best_eval_accuracy:
+        is_new_best = accuracy > self.best_eval_accuracy
+        if is_new_best:
             self.best_eval_accuracy = accuracy
             self.best_eval_round = resolved_round
             self.best_model_state = {k: v.cpu().clone() for k, v in self.model.state_dict().items()}
@@ -1894,8 +1900,10 @@ class FedMedAIClient(fl.client.NumPyClient):
 
         if self.save_local_metrics:
             self._save_client_csvs()
-            self._save_client_plots()
-            self._save_latest_state(server_round=resolved_round, strategy=strategy)
+            if is_new_best:
+                self._save_client_plots()
+            if self.auto_resume:
+                self._save_latest_state(server_round=resolved_round, strategy=strategy)
 
         ping_str = f" | ping={eval_ping_ms:.2f}ms" if eval_ping_ms is not None and eval_ping_ms >= 0 else ""
         print(
