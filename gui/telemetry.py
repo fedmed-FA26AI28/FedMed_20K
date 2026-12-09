@@ -116,7 +116,7 @@ class HardwareTelemetryMonitor:
         self.callback = callback
         self._running = False
         self._thread: Optional[threading.Thread] = None
-        self._nvml = _NVMLBackend()
+        self._nvml: Optional[_NVMLBackend] = None
         self._smi_available: Optional[bool] = None
         self._torch_cuda_available: Optional[bool] = None
 
@@ -189,9 +189,10 @@ class HardwareTelemetryMonitor:
     def _sample_gpu(self) -> Dict[str, Any]:
         """Fetch GPU and VRAM metrics with NVML -> nvidia-smi -> PyTorch -> CPU fallbacks."""
         # 1. Native NVML query
-        res = self._nvml.query()
-        if res:
-            return res
+        if self._nvml is not None:
+            res = self._nvml.query()
+            if res:
+                return res
 
         # 2. nvidia-smi subprocess query (skip permanently if absent)
         if self._smi_available is not False:
@@ -225,8 +226,8 @@ class HardwareTelemetryMonitor:
             except Exception:
                 self._smi_available = False
 
-        # 3. PyTorch fallback (cache negative CUDA availability)
-        if self._torch_cuda_available is not False:
+        # 3. PyTorch fallback (cache negative CUDA availability; never trigger cold import at startup)
+        if self._torch_cuda_available is not False and "torch" in sys.modules:
             try:
                 import torch
                 cuda_ok = bool(torch.cuda.is_available())
@@ -266,6 +267,8 @@ class HardwareTelemetryMonitor:
         return metrics
 
     def _run(self):
+        if self._nvml is None:
+            self._nvml = _NVMLBackend()
         # Warmup CPU measurement so first sample isn't 0.0
         if HAS_PSUTIL:
             try:

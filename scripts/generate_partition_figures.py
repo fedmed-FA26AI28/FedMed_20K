@@ -1,4 +1,4 @@
-"""Generate publication-ready data-partition figures and count matrices.
+"""Generate data-partition figures and count matrices.
 
 Features:
 - Step 1: Count matrices saved to results/partition_counts.npz
@@ -15,7 +15,7 @@ import matplotlib.ticker as ticker
 from matplotlib.patches import Patch
 from medmnist import INFO
 
-# Set matplotlib publication style
+# Set matplotlib figure style
 plt.rcParams.update({
     "font.family": "serif",
     "font.size": 8,
@@ -71,7 +71,7 @@ def get_class_names(dataset_name: str) -> list[str]:
         names = []
         for i in range(len(label_dict)):
             name = label_dict[str(i)]
-            # Clean up excessively long BloodMNIST label for compact publication legend
+            # Clean up excessively long BloodMNIST label for compact legend
             if "immature granulocytes" in name.lower():
                 name = "immature granulocytes"
             names.append(name)

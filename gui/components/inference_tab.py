@@ -5,23 +5,18 @@ from __future__ import annotations
 import math
 import os
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import customtkinter as ctk
-import matplotlib
-
-matplotlib.use("TkAgg")
-import numpy as np
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from matplotlib.figure import Figure
-from PIL import Image
 
 from gui import theme as T
 from gui.config_manager import DATASETS, IMAGE_SIZES, PROJECT_ROOT, format_image_size, parse_image_size
 from inference.engine import (
+    DEFAULT_ROUTING_MODE,
     CheckpointInfo,
     DatasetEvaluationResult,
     ModelInferenceEngine,
@@ -31,7 +26,6 @@ from inference.engine import (
     export_evaluation_json,
     inspect_checkpoint,
 )
-from models.multi_bn import DEFAULT_ROUTING_MODE, MultiBNWrapper
 
 ROUTING_MODE_TO_LABEL: Dict[str, str] = {
     "min_entropy": "Min Entropy",
@@ -74,9 +68,20 @@ class InferenceTab(ctk.CTkFrame):
         self._is_evaluating: bool = False
         self._cancel_event: Optional[threading.Event] = None
         self._inspect_seq: int = 0
+        self._inspect_after_id: Optional[str] = None
+
+        self._checkpoints_loaded: bool = False
+        self._last_refresh_ts: float = 0.0
+        self._refresh_seq: int = 0
+        self._refresh_in_flight: bool = False
 
         self._resize_after_id: Optional[str] = None
         self._syncing_host: bool = False
+        self._chart_initialized: bool = False
+        self._last_chart_px: Tuple[int, int] = (0, 0)
+        self.fig: Optional[Any] = None
+        self.canvas: Optional[Any] = None
+        self._expanded_chart_dialog: Optional[Any] = None
 
         self._summary_value_labels: Dict[str, ctk.CTkLabel] = {}
         self._prob_row_widgets: List[ctk.CTkFrame] = []
@@ -84,7 +89,6 @@ class InferenceTab(ctk.CTkFrame):
         self._multibn_visible: bool = False
 
         self._build_ui()
-        self.refresh_checkpoints(select_latest=True)
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -118,6 +122,7 @@ class InferenceTab(ctk.CTkFrame):
         card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
 
         # Row 1: Checkpoint picker + Refresh + Browse + Loaded Status Badge
+        # Pack right-anchored action/status widgets BEFORE the expanding combo box.
         row1 = ctk.CTkFrame(card, fg_color="transparent")
         row1.pack(fill="x", padx=12, pady=(10, 4))
 
@@ -126,53 +131,9 @@ class InferenceTab(ctk.CTkFrame):
             text="Checkpoint:",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=T.MUTED,
-            width=78,
+            width=72,
             anchor="w",
         ).pack(side="left", padx=(0, 6))
-
-        self.cmb_checkpoint = ctk.CTkComboBox(
-            row1,
-            values=["No checkpoints found in results/"],
-            height=28,
-            font=ctk.CTkFont(size=11),
-            fg_color=T.SURFACE,
-            border_color=T.BORDER,
-            text_color=T.TEXT,
-            button_color=T.PRIMARY,
-            button_hover_color=T.PRIMARY_HOVER,
-            command=self._on_checkpoint_selected,
-        )
-        self.cmb_checkpoint.pack(side="left", fill="x", expand=True, padx=(0, 6))
-
-        self.btn_refresh_ckpts = ctk.CTkButton(
-            row1,
-            text="Refresh",
-            width=72,
-            height=28,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color=T.SURFACE,
-            hover_color=T.BORDER,
-            text_color=T.TEXT,
-            border_width=1,
-            border_color=T.BORDER,
-            command=lambda: self.refresh_checkpoints(select_latest=False),
-        )
-        self.btn_refresh_ckpts.pack(side="left", padx=(0, 6))
-
-        self.btn_browse_ckpt = ctk.CTkButton(
-            row1,
-            text="Browse .pth/.pt",
-            width=108,
-            height=28,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color=T.SURFACE,
-            hover_color=T.BORDER,
-            text_color=T.TEXT,
-            border_width=1,
-            border_color=T.BORDER,
-            command=self._browse_checkpoint,
-        )
-        self.btn_browse_ckpt.pack(side="left", padx=(0, 8))
 
         self.lbl_model_status = ctk.CTkLabel(
             row1,
@@ -186,23 +147,81 @@ class InferenceTab(ctk.CTkFrame):
         )
         self.lbl_model_status.pack(side="right")
 
-        # Row 2: Dataset + Model Arch + Device + Load Model button
+        self.btn_browse_ckpt = ctk.CTkButton(
+            row1,
+            text="Browse .pth/.pt",
+            width=104,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=T.SURFACE,
+            hover_color=T.BORDER,
+            text_color=T.TEXT,
+            border_width=1,
+            border_color=T.BORDER,
+            command=self._browse_checkpoint,
+        )
+        self.btn_browse_ckpt.pack(side="right", padx=(0, 8))
+
+        self.btn_refresh_ckpts = ctk.CTkButton(
+            row1,
+            text="Refresh",
+            width=68,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=T.SURFACE,
+            hover_color=T.BORDER,
+            text_color=T.TEXT,
+            border_width=1,
+            border_color=T.BORDER,
+            command=lambda: self.refresh_checkpoints(select_latest=False, force=True),
+        )
+        self.btn_refresh_ckpts.pack(side="right", padx=(0, 6))
+
+        self.cmb_checkpoint = ctk.CTkComboBox(
+            row1,
+            values=["Open tab to scan checkpoints..."],
+            height=28,
+            font=ctk.CTkFont(size=11),
+            fg_color=T.SURFACE,
+            border_color=T.BORDER,
+            text_color=T.TEXT,
+            button_color=T.PRIMARY,
+            button_hover_color=T.PRIMARY_HOVER,
+            command=self._on_checkpoint_selected,
+        )
+        self.cmb_checkpoint.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        # Row 2: Dataset + Size + Model Arch + Device + Load Model button
+        # Pack btn_load_model FIRST on the right so narrow windows never clip it.
         row2 = ctk.CTkFrame(card, fg_color="transparent")
-        row2.pack(fill="x", padx=12, pady=(4, 10))
+        row2.pack(fill="x", padx=12, pady=(4, 4))
+
+        self.btn_load_model = ctk.CTkButton(
+            row2,
+            text="Load Model",
+            width=108,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=T.PRIMARY,
+            hover_color=T.PRIMARY_HOVER,
+            text_color=T.ON_ACCENT,
+            command=self._load_selected_model_async,
+        )
+        self.btn_load_model.pack(side="right", padx=(8, 0))
 
         ctk.CTkLabel(
             row2,
             text="Dataset:",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=T.MUTED,
-            width=78,
+            width=54,
             anchor="w",
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 4))
 
         self.cmb_dataset = ctk.CTkComboBox(
             row2,
             values=list(DATASETS),
-            width=140,
+            width=122,
             height=28,
             font=ctk.CTkFont(size=11),
             fg_color=T.SURFACE,
@@ -213,19 +232,19 @@ class InferenceTab(ctk.CTkFrame):
             command=lambda _v: self._notify_state_change(),
         )
         self.cmb_dataset.set("bloodmnist")
-        self.cmb_dataset.pack(side="left", padx=(0, 12))
+        self.cmb_dataset.pack(side="left", padx=(0, 8))
 
         ctk.CTkLabel(
             row2,
             text="Size:",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=T.MUTED,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 4))
 
         self.cmb_img_size = ctk.CTkComboBox(
             row2,
             values=list(IMAGE_SIZES),
-            width=94,
+            width=84,
             height=28,
             font=ctk.CTkFont(size=11),
             fg_color=T.SURFACE,
@@ -236,19 +255,19 @@ class InferenceTab(ctk.CTkFrame):
             command=lambda _v: self._on_img_size_changed(_v),
         )
         self.cmb_img_size.set("28x28")
-        self.cmb_img_size.pack(side="left", padx=(0, 12))
+        self.cmb_img_size.pack(side="left", padx=(0, 8))
 
         ctk.CTkLabel(
             row2,
             text="Model:",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=T.MUTED,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 4))
 
         self.cmb_model_arch = ctk.CTkComboBox(
             row2,
             values=["Auto", "baseline_bn", "baseline", "mobilenet_v3_small"],
-            width=148,
+            width=144,
             height=28,
             font=ctk.CTkFont(size=11),
             fg_color=T.SURFACE,
@@ -258,19 +277,19 @@ class InferenceTab(ctk.CTkFrame):
             button_hover_color=T.PRIMARY_HOVER,
         )
         self.cmb_model_arch.set("Auto")
-        self.cmb_model_arch.pack(side="left", padx=(0, 14))
+        self.cmb_model_arch.pack(side="left", padx=(0, 8))
 
         ctk.CTkLabel(
             row2,
             text="Device:",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=T.MUTED,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 4))
 
         self.cmb_device = ctk.CTkComboBox(
             row2,
             values=["Auto", "CUDA", "CPU"],
-            width=96,
+            width=80,
             height=28,
             font=ctk.CTkFont(size=11),
             fg_color=T.SURFACE,
@@ -280,29 +299,25 @@ class InferenceTab(ctk.CTkFrame):
             button_hover_color=T.PRIMARY_HOVER,
         )
         self.cmb_device.set("Auto")
-        self.cmb_device.pack(side="left", padx=(0, 12))
+        self.cmb_device.pack(side="left", padx=(0, 6))
 
+        # Row 2b: Dedicated wrapping checkpoint metadata hint row (never competes with Load Model)
         self.lbl_ckpt_hint = ctk.CTkLabel(
-            row2,
+            card,
             text="Select a trained checkpoint and click Load Model.",
             font=ctk.CTkFont(size=11),
             text_color=T.MUTED,
             anchor="w",
+            justify="left",
+            wraplength=680,
         )
-        self.lbl_ckpt_hint.pack(side="left", fill="x", expand=True, padx=(0, 10))
-
-        self.btn_load_model = ctk.CTkButton(
-            row2,
-            text="Load Model",
-            width=116,
-            height=28,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color=T.PRIMARY,
-            hover_color=T.PRIMARY_HOVER,
-            text_color=T.ON_ACCENT,
-            command=self._load_selected_model_async,
+        self.lbl_ckpt_hint.pack(fill="x", padx=12, pady=(0, 8))
+        card.bind(
+            "<Configure>",
+            lambda e: self.lbl_ckpt_hint.configure(
+                wraplength=max(260, int(e.width / T.get_widget_scale(card)) - 32)
+            ),
         )
-        self.btn_load_model.pack(side="right")
 
         # Row 3 (hidden by default): Multi-BN Routing info strip
         self.multibn_row = ctk.CTkFrame(card, fg_color=T.SURFACE, corner_radius=8)
@@ -567,80 +582,11 @@ class InferenceTab(ctk.CTkFrame):
         ctrl_row = ctk.CTkFrame(ctrl_card, fg_color="transparent")
         ctrl_row.pack(fill="x", padx=12, pady=8)
 
-        ctk.CTkLabel(
-            ctrl_row,
-            text="Split:",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=T.MUTED,
-        ).pack(side="left", padx=(0, 6))
-
-        self.cmb_eval_split = ctk.CTkComboBox(
-            ctrl_row,
-            values=["Validation Set (val)", "Test Set (test)"],
-            width=165,
-            height=28,
-            font=ctk.CTkFont(size=11),
-            fg_color=T.SURFACE,
-            border_color=T.BORDER,
-            text_color=T.TEXT,
-            button_color=T.PRIMARY,
-            button_hover_color=T.PRIMARY_HOVER,
-            command=lambda _v: self._notify_state_change(),
-        )
-        self.cmb_eval_split.set("Validation Set (val)")
-        self.cmb_eval_split.pack(side="left", padx=(0, 12))
-
-        ctk.CTkLabel(
-            ctrl_row,
-            text="Batch:",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=T.MUTED,
-        ).pack(side="left", padx=(0, 6))
-
-        self.entry_batch_size = ctk.CTkEntry(
-            ctrl_row,
-            width=54,
-            height=28,
-            font=ctk.CTkFont(family=T.MONO_FONT, size=11),
-            fg_color=T.SURFACE,
-            border_color=T.BORDER,
-            text_color=T.TEXT,
-        )
-        self.entry_batch_size.insert(0, "64")
-        self.entry_batch_size.pack(side="left", padx=(0, 12))
-
-        self.btn_run_eval = ctk.CTkButton(
-            ctrl_row,
-            text="Run Evaluation",
-            width=122,
-            height=28,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color=T.PRIMARY,
-            hover_color=T.PRIMARY_HOVER,
-            text_color=T.ON_ACCENT,
-            command=self._run_dataset_evaluation_async,
-        )
-        self.btn_run_eval.pack(side="left", padx=(0, 6))
-
-        self.btn_cancel_eval = ctk.CTkButton(
-            ctrl_row,
-            text="Cancel",
-            width=72,
-            height=28,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color=T.DANGER,
-            hover_color=T.DANGER_HOVER,
-            text_color=T.ON_ACCENT,
-            state="disabled",
-            command=self.cancel_running,
-        )
-        self.btn_cancel_eval.pack(side="left", padx=(0, 12))
-
-        # Export buttons on Right
+        # Pack export buttons FIRST on Right so narrow windows never clip them
         self.btn_export_json = ctk.CTkButton(
             ctrl_row,
             text="JSON",
-            width=58,
+            width=56,
             height=28,
             font=ctk.CTkFont(size=11, weight="bold"),
             fg_color=T.SURFACE,
@@ -656,7 +602,7 @@ class InferenceTab(ctk.CTkFrame):
         self.btn_export_csv = ctk.CTkButton(
             ctrl_row,
             text="CSV",
-            width=56,
+            width=54,
             height=28,
             font=ctk.CTkFont(size=11, weight="bold"),
             fg_color=T.SURFACE,
@@ -672,7 +618,7 @@ class InferenceTab(ctk.CTkFrame):
         self.btn_save_png = ctk.CTkButton(
             ctrl_row,
             text="Save PNG",
-            width=78,
+            width=74,
             height=28,
             font=ctk.CTkFont(size=11, weight="bold"),
             fg_color=T.SURFACE,
@@ -683,7 +629,76 @@ class InferenceTab(ctk.CTkFrame):
             state="disabled",
             command=self._save_chart_png,
         )
-        self.btn_save_png.pack(side="right", padx=4)
+        self.btn_save_png.pack(side="right", padx=(8, 4))
+
+        ctk.CTkLabel(
+            ctrl_row,
+            text="Split:",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=T.MUTED,
+        ).pack(side="left", padx=(0, 6))
+
+        self.cmb_eval_split = ctk.CTkComboBox(
+            ctrl_row,
+            values=["Validation Set (val)", "Test Set (test)"],
+            width=155,
+            height=28,
+            font=ctk.CTkFont(size=11),
+            fg_color=T.SURFACE,
+            border_color=T.BORDER,
+            text_color=T.TEXT,
+            button_color=T.PRIMARY,
+            button_hover_color=T.PRIMARY_HOVER,
+            command=lambda _v: self._notify_state_change(),
+        )
+        self.cmb_eval_split.set("Validation Set (val)")
+        self.cmb_eval_split.pack(side="left", padx=(0, 8))
+
+        ctk.CTkLabel(
+            ctrl_row,
+            text="Batch:",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=T.MUTED,
+        ).pack(side="left", padx=(0, 6))
+
+        self.entry_batch_size = ctk.CTkEntry(
+            ctrl_row,
+            width=52,
+            height=28,
+            font=ctk.CTkFont(family=T.MONO_FONT, size=11),
+            fg_color=T.SURFACE,
+            border_color=T.BORDER,
+            text_color=T.TEXT,
+        )
+        self.entry_batch_size.insert(0, "64")
+        self.entry_batch_size.pack(side="left", padx=(0, 8))
+
+        self.btn_run_eval = ctk.CTkButton(
+            ctrl_row,
+            text="Run Evaluation",
+            width=116,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=T.PRIMARY,
+            hover_color=T.PRIMARY_HOVER,
+            text_color=T.ON_ACCENT,
+            command=self._run_dataset_evaluation_async,
+        )
+        self.btn_run_eval.pack(side="left", padx=(0, 6))
+
+        self.btn_cancel_eval = ctk.CTkButton(
+            ctrl_row,
+            text="Cancel",
+            width=68,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=T.DANGER,
+            hover_color=T.DANGER_HOVER,
+            text_color=T.ON_ACCENT,
+            state="disabled",
+            command=self.cancel_running,
+        )
+        self.btn_cancel_eval.pack(side="left", padx=(0, 8))
 
         # 2. Progress Row
         prog_row = ctk.CTkFrame(self.eval_frame, fg_color="transparent")
@@ -770,10 +785,26 @@ class InferenceTab(ctk.CTkFrame):
 
         ctk.CTkLabel(
             chart_hdr,
-            text="EVALUATION VISUALIZATION",
+            text="VISUALIZATION",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=T.TEXT,
-        ).pack(side="left", padx=(10, 8))
+        ).pack(side="left", padx=(10, 6))
+
+        self.btn_expand_chart = ctk.CTkButton(
+            chart_hdr,
+            text="Expand",
+            width=58,
+            height=26,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            fg_color=T.PANEL,
+            hover_color=T.BORDER,
+            text_color=T.TEXT,
+            border_width=1,
+            border_color=T.BORDER,
+            state="disabled",
+            command=self._open_expanded_chart_dialog,
+        )
+        self.btn_expand_chart.pack(side="right", padx=(4, 8))
 
         self.seg_chart_mode = ctk.CTkSegmentedButton(
             chart_hdr,
@@ -789,14 +820,12 @@ class InferenceTab(ctk.CTkFrame):
             command=self._on_chart_mode_changed,
         )
         self.seg_chart_mode.set("CM (Counts)")
-        self.seg_chart_mode.pack(side="right", padx=8)
+        self.seg_chart_mode.pack(side="right", padx=(4, 2))
 
         self.chart_host = ctk.CTkFrame(chart_card, fg_color="transparent")
         self.chart_host.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.chart_host.pack_propagate(False)
         self.chart_host.bind("<Configure>", self._on_chart_host_configure)
-
-        self._build_chart_figure()
 
         # Right Per-Class Table Card
         table_card = ctk.CTkFrame(
@@ -871,8 +900,15 @@ class InferenceTab(ctk.CTkFrame):
 
     def _set_appearance_mode(self, mode):
         super()._set_appearance_mode(mode)
-        if hasattr(self, "fig") and hasattr(self, "canvas"):
+        if self.fig is not None and self.canvas is not None:
             self._redraw_evaluation_chart()
+        dlg = self._expanded_chart_dialog
+        if dlg is not None and dlg.winfo_exists():
+            try:
+                dlg.configure(fg_color=T.BACKGROUND)
+                self._redraw_expanded_chart_dialog()
+            except Exception:
+                pass
 
     def _compute_initial_figsize(self, default_w: float = 5.4, default_h: float = 4.0) -> Tuple[float, float]:
         host = getattr(self, "chart_host", None)
@@ -894,18 +930,36 @@ class InferenceTab(ctk.CTkFrame):
                 return max(2.2, hw / eff_dpi), max(1.8, hh / eff_dpi)
         return default_w, default_h
 
+    def _ensure_chart_figure(self):
+        """Lazily import Matplotlib and build the evaluation FigureCanvasTkAgg on first use."""
+        if self._chart_initialized and self.fig is not None and self.canvas is not None:
+            return
+        self._build_chart_figure()
+
     def _build_chart_figure(self):
-        if hasattr(self, "canvas") and self.canvas is not None:
-            self.canvas.get_tk_widget().destroy()
+        import matplotlib
+
+        matplotlib.use("TkAgg")
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        from matplotlib.figure import Figure
+
+        if self.canvas is not None:
+            try:
+                self.canvas.get_tk_widget().destroy()
+            except Exception:
+                pass
 
         fig_w, fig_h = self._compute_initial_figsize()
         self.fig = Figure(figsize=(fig_w, fig_h), dpi=100, facecolor=T.resolve(T.PANEL), layout="constrained")
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.chart_host)
-        self.canvas.get_tk_widget().place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        tk_widget = self.canvas.get_tk_widget()
+        tk_widget.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        tk_widget.bind("<Map>", lambda _e: self.after_idle(self.sync_canvas_layout), add="+")
+        self._chart_initialized = True
         self._redraw_evaluation_chart()
 
     def _on_chart_host_configure(self, event=None):
-        if self._syncing_host:
+        if self._syncing_host or not self._chart_initialized:
             return
         if self._resize_after_id is not None:
             try:
@@ -921,6 +975,8 @@ class InferenceTab(ctk.CTkFrame):
 
     def sync_canvas_layout(self):
         """Force Matplotlib figure to fit host bounds when entering the tab."""
+        if self._active_mode == "eval":
+            self._ensure_chart_figure()
         self._sync_figure_to_host()
 
     def _sync_figure_to_host(self):
@@ -928,8 +984,8 @@ class InferenceTab(ctk.CTkFrame):
         if self._syncing_host:
             return
         host = getattr(self, "chart_host", None)
-        canvas = getattr(self, "canvas", None)
-        fig = getattr(self, "fig", None)
+        canvas = self.canvas
+        fig = self.fig
         if host is None or canvas is None or fig is None:
             return
         try:
@@ -945,7 +1001,18 @@ class InferenceTab(ctk.CTkFrame):
         dpival = float(getattr(fig, "dpi", 100.0) or 100.0)
         cur_w = fig.get_figwidth() * dpival
         cur_h = fig.get_figheight() * dpival
-        if abs(cur_w - hw) <= 2 and abs(cur_h - hh) <= 2:
+        try:
+            photo_w = int(canvas._tkphoto.width())
+            photo_h = int(canvas._tkphoto.height())
+        except Exception:
+            photo_w, photo_h = int(round(cur_w)), int(round(cur_h))
+
+        if (
+            abs(cur_w - hw) <= 2
+            and abs(cur_h - hh) <= 2
+            and abs(photo_w - hw) <= 2
+            and abs(photo_h - hh) <= 2
+        ):
             return
 
         self._syncing_host = True
@@ -961,9 +1028,26 @@ class InferenceTab(ctk.CTkFrame):
         finally:
             self._syncing_host = False
 
+        if self._last_eval_result is not None and (
+            abs(hw - self._last_chart_px[0]) >= 20 or abs(hh - self._last_chart_px[1]) >= 20
+        ):
+            self._last_chart_px = (hw, hh)
+            self._redraw_evaluation_chart()
+
     # ------------------------------------------------------------------
     # Mode Switching & Checkpoint Discovery / Loading
     # ------------------------------------------------------------------
+
+    def on_tab_activated(self):
+        """Called when the user switches to the Model Inference workspace."""
+        self.refresh_checkpoints(select_latest=not self._checkpoints_loaded, force=False)
+        if self._active_mode == "eval":
+            self.after_idle(self.sync_canvas_layout)
+
+    def invalidate_checkpoints_cache(self):
+        """Force the next checkpoint refresh to rescan disk."""
+        self._checkpoints_loaded = False
+        self._last_refresh_ts = 0.0
 
     def _on_input_mode_changed(self, choice: str):
         self._active_mode = "eval" if "Validation" in choice else "single"
@@ -977,6 +1061,7 @@ class InferenceTab(ctk.CTkFrame):
         else:
             self.single_frame.grid_forget()
             self.eval_frame.grid(row=0, column=0, sticky="nsew")
+            self._ensure_chart_figure()
             self.after_idle(self.sync_canvas_layout)
 
     def _on_chart_mode_changed(self, choice: str):
@@ -987,14 +1072,18 @@ class InferenceTab(ctk.CTkFrame):
         else:
             self._chart_mode = "counts"
         self._redraw_evaluation_chart()
+        self._redraw_expanded_chart_dialog()
 
-    def refresh_checkpoints(self, select_latest: bool = False):
-        """Scan results/ for trained checkpoints and update selector without losing custom choices."""
-        prev_choice = self.cmb_checkpoint.get()
-        prev_path = self._checkpoint_label_to_path.get(prev_choice)
-
-        self._checkpoints = discover_checkpoints(PROJECT_ROOT / "results")
+    def _apply_checkpoint_list(
+        self,
+        checkpoints: List[CheckpointInfo],
+        prev_choice: str,
+        prev_path: Optional[str],
+        select_latest: bool,
+    ):
+        self._checkpoints = checkpoints
         self._checkpoint_label_to_path.clear()
+        ckpt_by_path: Dict[str, CheckpointInfo] = {}
 
         labels: List[str] = []
         for ckpt in self._checkpoints:
@@ -1002,6 +1091,7 @@ class InferenceTab(ctk.CTkFrame):
             ds_part = f" · {ckpt.dataset_hint}" if ckpt.dataset_hint else ""
             label = f"[{tag}] {ckpt.display_name} ({ckpt.size_kb:.0f} KB{ds_part})"
             self._checkpoint_label_to_path[label] = ckpt.path
+            ckpt_by_path[ckpt.path] = ckpt
             labels.append(label)
 
         if self._custom_checkpoint_path and os.path.isfile(self._custom_checkpoint_path):
@@ -1025,8 +1115,82 @@ class InferenceTab(ctk.CTkFrame):
             selected_label = prev_choice
 
         self.cmb_checkpoint.set(selected_label)
-        if selected_label in self._checkpoint_label_to_path:
-            self._inspect_checkpoint_hint(self._checkpoint_label_to_path[selected_label])
+        selected_path = self._checkpoint_label_to_path.get(selected_label)
+        if selected_path:
+            ckpt_info = ckpt_by_path.get(selected_path)
+            already_loaded = bool(
+                self.engine.loaded_path
+                and os.path.normcase(os.path.abspath(self.engine.loaded_path))
+                == os.path.normcase(os.path.abspath(selected_path))
+            )
+            if not already_loaded and ckpt_info is not None:
+                if ckpt_info.dataset_hint and ckpt_info.dataset_hint in DATASETS:
+                    self.cmb_dataset.set(ckpt_info.dataset_hint)
+                if ckpt_info.img_size_hint is not None:
+                    self.cmb_img_size.set(format_image_size(ckpt_info.img_size_hint))
+                if ckpt_info.model_hint:
+                    self.cmb_model_arch.set(ckpt_info.model_hint)
+            self._schedule_checkpoint_inspect(selected_path, delay_ms=180)
+        elif self._loaded_info is None:
+            self.lbl_ckpt_hint.configure(
+                text="No checkpoints found in results/. Use Browse .pth/.pt to select a model.",
+                text_color=T.MUTED,
+            )
+
+    def refresh_checkpoints(self, select_latest: bool = False, force: bool = False):
+        """Asynchronously scan results/ for trained checkpoints and update selector without blocking UI."""
+        now = time.monotonic()
+        if not force and self._checkpoints_loaded and (now - self._last_refresh_ts) < 10.0:
+            return
+        if self._refresh_in_flight and not force:
+            return
+
+        self._refresh_seq += 1
+        req_seq = self._refresh_seq
+        self._refresh_in_flight = True
+
+        prev_choice = self.cmb_checkpoint.get()
+        prev_path = self._checkpoint_label_to_path.get(prev_choice)
+
+        self.btn_refresh_ckpts.configure(state="disabled", text="...")
+        if self._loaded_info is None and not self._checkpoints_loaded:
+            self.lbl_ckpt_hint.configure(
+                text="Scanning results/ for checkpoints...",
+                text_color=T.MUTED,
+            )
+
+        def _worker():
+            try:
+                ckpts = discover_checkpoints(PROJECT_ROOT / "results")
+            except Exception as exc:
+                err_msg = str(exc)
+
+                def _on_err():
+                    if req_seq != self._refresh_seq:
+                        return
+                    self._refresh_in_flight = False
+                    self.btn_refresh_ckpts.configure(state="normal", text="Refresh")
+                    if self._loaded_info is None:
+                        self.lbl_ckpt_hint.configure(
+                            text=f"Checkpoint scan warning: {err_msg}",
+                            text_color=T.WARNING,
+                        )
+
+                self._safe_after(_on_err)
+                return
+
+            def _on_ok():
+                if req_seq != self._refresh_seq:
+                    return
+                self._refresh_in_flight = False
+                self._checkpoints_loaded = True
+                self._last_refresh_ts = time.monotonic()
+                self.btn_refresh_ckpts.configure(state="normal", text="Refresh")
+                self._apply_checkpoint_list(ckpts, prev_choice, prev_path, select_latest)
+
+            self._safe_after(_on_ok)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _browse_checkpoint(self):
         path = filedialog.askopenfilename(
@@ -1041,20 +1205,48 @@ class InferenceTab(ctk.CTkFrame):
         custom_lbl = f"[BROWSED] {Path(resolved).name} ({resolved})"
         self._checkpoint_label_to_path[custom_lbl] = resolved
 
-        current_vals = [v for v in (self.cmb_checkpoint.cget("values") or []) if v != "No checkpoints found in results/"]
+        current_vals = [
+            v
+            for v in (self.cmb_checkpoint.cget("values") or [])
+            if v not in ("No checkpoints found in results/", "Open tab to scan checkpoints...")
+        ]
         if custom_lbl not in current_vals:
             current_vals.insert(0, custom_lbl)
         self.cmb_checkpoint.configure(values=current_vals)
         self.cmb_checkpoint.set(custom_lbl)
-        self._inspect_checkpoint_hint(resolved)
+        self._schedule_checkpoint_inspect(resolved, delay_ms=50)
 
     def _on_checkpoint_selected(self, choice: str):
         path = self._checkpoint_label_to_path.get(choice)
         if path:
-            self._inspect_checkpoint_hint(path)
+            self._schedule_checkpoint_inspect(path, delay_ms=180)
+
+    def _schedule_checkpoint_inspect(self, ckpt_path: str, delay_ms: int = 180):
+        """Debounce checkpoint inspection so rapid selection/tab switches don't spawn redundant torch.load calls."""
+        if self._inspect_after_id is not None:
+            try:
+                self.after_cancel(self._inspect_after_id)
+            except Exception:
+                pass
+            self._inspect_after_id = None
+
+        def _trigger():
+            self._inspect_after_id = None
+            try:
+                if not self.winfo_exists() or not self.winfo_ismapped():
+                    return
+            except Exception:
+                return
+            self._inspect_checkpoint_hint(ckpt_path)
+
+        try:
+            if self.winfo_exists():
+                self._inspect_after_id = self.after(delay_ms, _trigger)
+        except Exception:
+            self._inspect_after_id = None
 
     def _is_multibn_loaded(self) -> bool:
-        return isinstance(self.engine.model, MultiBNWrapper) or bool(
+        return self.engine.is_multi_bn() or bool(
             isinstance(self._loaded_info, dict) and self._loaded_info.get("is_multi_bn")
         )
 
@@ -1085,24 +1277,28 @@ class InferenceTab(ctk.CTkFrame):
             self.cmb_dataset.set(info["dataset_name"])
         if info.get("img_size") is not None:
             self.cmb_img_size.set(format_image_size(info["img_size"]))
+        if info.get("model_name"):
+            self.cmb_model_arch.set(info["model_name"])
         dev_label = str(info["device"]).upper()
         if info.get("is_multi_bn"):
             k_branches = int(info.get("num_bn_clients", 0))
-            badge = (
-                f"Loaded · {info['model_name']} · Multi-BN (K={k_branches}) · "
-                f"{info['num_classes']} cls · {info['img_size']}×{info['img_size']} · {dev_label}"
-            )
+            mbn_part = f" · Multi-BN (K={k_branches})"
+            badge = f"Loaded · {info['img_size']}×{info['img_size']} · {dev_label}"
             self._set_multibn_controls_visible(
                 True,
                 num_branches=k_branches,
             )
         else:
-            badge = f"Loaded · {info['model_name']} · {info['num_classes']} cls · {info['img_size']}×{info['img_size']} · {dev_label}"
+            mbn_part = ""
+            badge = f"Loaded · {info['img_size']}×{info['img_size']} · {dev_label}"
             self._set_multibn_controls_visible(False)
 
         self.lbl_model_status.configure(text=badge, text_color=T.SUCCESS, fg_color=T.SUCCESS_SURFACE)
         self.lbl_ckpt_hint.configure(
-            text=f"{info['filename']} ({info['total_params']:,} params) ready for inference.",
+            text=(
+                f"{info['filename']} · {info['model_name']}{mbn_part} · "
+                f"{info['num_classes']} cls · {info['total_params']:,} params ready for inference."
+            ),
             text_color=T.MUTED,
         )
         self._notify_state_change()
@@ -1250,7 +1446,9 @@ class InferenceTab(ctk.CTkFrame):
     def _on_img_size_changed(self, _val: str):
         src = self._current_image_source
         if src is not None:
-            pil_img: Optional[Image.Image] = None
+            from PIL import Image
+
+            pil_img: Optional[Any] = None
             if isinstance(src, Image.Image):
                 pil_img = src
             elif isinstance(src, (str, Path)) and os.path.isfile(str(src)):
@@ -1302,11 +1500,13 @@ class InferenceTab(ctk.CTkFrame):
 
     def _update_image_preview(
         self,
-        pil_img: Image.Image,
+        pil_img: Any,
         source_label: str,
         ground_truth: Optional[int] = None,
         dataset_name: Optional[str] = None,
     ):
+        from PIL import Image
+
         box_size = 220
         orig_w, orig_h = pil_img.size
         disp = pil_img.convert("RGB")
@@ -1626,6 +1826,22 @@ class InferenceTab(ctk.CTkFrame):
         """Signal any active validation-set evaluation thread to stop cleanly."""
         if self._cancel_event is not None:
             self._cancel_event.set()
+        for attr in ("_inspect_after_id", "_resize_after_id"):
+            timer_id = getattr(self, attr, None)
+            if timer_id is not None:
+                try:
+                    self.after_cancel(timer_id)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        dlg = self._expanded_chart_dialog
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+            except Exception:
+                pass
+            self._expanded_chart_dialog = None
 
     def render_evaluation_result(self, result: DatasetEvaluationResult):
         """Update summary chips, confusion matrix / bar chart, and per-class metrics table."""
@@ -1648,6 +1864,8 @@ class InferenceTab(ctk.CTkFrame):
         self.btn_save_png.configure(state="normal")
         self.btn_export_csv.configure(state="normal")
         self.btn_export_json.configure(state="normal")
+        if hasattr(self, "btn_expand_chart"):
+            self.btn_expand_chart.configure(state="normal")
 
         # Update summary chips
         self._summary_value_labels["accuracy"].configure(
@@ -1676,7 +1894,11 @@ class InferenceTab(ctk.CTkFrame):
         )
 
         self._populate_per_class_table(result)
+        self._ensure_chart_figure()
         self._redraw_evaluation_chart()
+        dlg = self._expanded_chart_dialog
+        if dlg is not None and dlg.winfo_exists():
+            self._redraw_expanded_chart_dialog()
         self._notify_state_change()
 
     def _populate_per_class_table(self, result: DatasetEvaluationResult):
@@ -1762,9 +1984,14 @@ class InferenceTab(ctk.CTkFrame):
             highlight=True,
         )
 
-    def _redraw_evaluation_chart(self):
-        if not hasattr(self, "fig") or not hasattr(self, "canvas"):
-            return
+    def _render_chart_on_figure(
+        self,
+        fig: Any,
+        res: Optional[DatasetEvaluationResult],
+        chart_mode: str,
+    ):
+        """Render Confusion Matrix or Per-Class Bars onto the provided Matplotlib Figure."""
+        import numpy as np
 
         panel_bg = T.resolve(T.PANEL)
         surf_bg = T.resolve(T.SURFACE)
@@ -1772,12 +1999,11 @@ class InferenceTab(ctk.CTkFrame):
         muted_col = T.resolve(T.MUTED)
         border_col = T.resolve(T.BORDER)
 
-        self.fig.clear()
-        self.fig.set_facecolor(panel_bg)
-        ax = self.fig.add_subplot(1, 1, 1)
+        fig.clear()
+        fig.set_facecolor(panel_bg)
+        ax = fig.add_subplot(1, 1, 1)
         ax.set_facecolor(surf_bg)
 
-        res = self._last_eval_result
         if res is None:
             ax.text(
                 0.5,
@@ -1793,53 +2019,113 @@ class InferenceTab(ctk.CTkFrame):
             ax.set_yticks([])
             for sp in ax.spines.values():
                 sp.set_color(border_col)
-            self.canvas.draw_idle()
             return
 
         labels = list(res.short_class_names)
         n_cls = len(labels)
 
-        if self._chart_mode in ("counts", "normalized"):
-            if self._chart_mode == "normalized":
+        if chart_mode in ("counts", "normalized"):
+            raw_cm = np.asarray(res.confusion_matrix, dtype=int)
+            if chart_mode == "normalized":
                 mat = np.asarray(res.confusion_matrix_normalized, dtype=float) * 100.0
-                title = f"Confusion Matrix (%) — {res.dataset_name.upper()} ({res.split})"
+                title = f"Confusion Matrix (Row %) — {res.dataset_name.upper()} ({res.split})"
                 vmax = 100.0
             else:
                 mat = np.asarray(res.confusion_matrix, dtype=float)
                 title = f"Confusion Matrix (Counts) — {res.dataset_name.upper()} ({res.split})"
                 vmax = max(1.0, float(mat.max()))
 
-            im = ax.imshow(mat, interpolation="nearest", cmap="Blues", vmin=0.0, vmax=vmax)
-            cbar = self.fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-            cbar.ax.tick_params(colors=muted_col, labelsize=8)
+            im = ax.imshow(mat, interpolation="nearest", cmap="Blues", vmin=0.0, vmax=vmax, aspect="auto")
+            cbar = fig.colorbar(im, ax=ax, fraction=0.042, pad=0.025)
+            if chart_mode == "normalized":
+                cbar.set_ticks([0, 25, 50, 75, 100])
+                cbar.set_ticklabels(["0%", "25%", "50%", "75%", "100%"])
+            cbar.ax.tick_params(colors=muted_col, labelsize=7.5)
             cbar.outline.set_edgecolor(border_col)
 
-            ax.set_title(title, color=text_col, fontsize=10, fontweight="bold", pad=8)
-            ax.set_xlabel("Predicted Label", color=muted_col, fontsize=9, fontweight="bold")
-            ax.set_ylabel("True Label", color=muted_col, fontsize=9, fontweight="bold")
+            fig_w_pt = max(180.0, float(fig.get_figwidth()) * 72.0)
+            fig_h_pt = max(140.0, float(fig.get_figheight()) * 72.0)
+            cell_w_pt = (fig_w_pt * 0.66) / max(1, n_cls)
+            cell_h_pt = (fig_h_pt * 0.58) / max(1, n_cls)
+
+            cell_texts: List[List[str]] = []
+            max_chars = 2
+            for i in range(n_cls):
+                row_txts: List[str] = []
+                for j in range(n_cls):
+                    val = float(mat[i, j])
+                    if chart_mode == "normalized":
+                        if raw_cm[i, j] == 0 or val < 0.05:
+                            txt = "0"
+                        elif val >= 99.95:
+                            txt = "100"
+                        elif cell_w_pt < 20.0:
+                            txt = f"{val:.0f}"
+                        else:
+                            txt = f"{val:.1f}"
+                    else:
+                        txt = f"{int(round(val))}"
+                    if len(txt) > max_chars:
+                        max_chars = len(txt)
+                    row_txts.append(txt)
+                cell_texts.append(row_txts)
+
+            ann_fs = max(5.5, min(10.5, (cell_w_pt * 0.82) / (max_chars * 0.60), cell_h_pt * 0.68))
+            tick_fs = max(6.5, min(9.0, cell_h_pt * 0.58, 8.5 if fig_h_pt >= 220 else 7.2))
+            title_fs = 10.0 if fig_w_pt >= 420 else (9.0 if fig_w_pt >= 320 else 8.0)
+            axis_lbl_fs = 8.5 if fig_h_pt >= 220 else 7.5
+
+            ax.set_title(title, color=text_col, fontsize=title_fs, fontweight="bold", pad=5)
+            ax.set_xlabel("Predicted Label", color=muted_col, fontsize=axis_lbl_fs, fontweight="bold", labelpad=2)
+            ax.set_ylabel("True Label", color=muted_col, fontsize=axis_lbl_fs, fontweight="bold", labelpad=3)
 
             ticks = np.arange(n_cls)
             ax.set_xticks(ticks)
             ax.set_yticks(ticks)
-            tick_fs = 8 if n_cls <= 9 else 7
-            ax.set_xticklabels(labels, rotation=35, ha="right", color=text_col, fontsize=tick_fs)
+            ax.set_xticklabels(
+                labels,
+                rotation=32,
+                ha="right",
+                rotation_mode="anchor",
+                color=text_col,
+                fontsize=tick_fs,
+            )
             ax.set_yticklabels(labels, color=text_col, fontsize=tick_fs)
+            ax.tick_params(axis="both", which="major", length=3, pad=2, colors=muted_col)
 
-            thresh = vmax * 0.52
-            ann_fs = 8 if n_cls <= 9 else 7
+            # Subtle cell grid lines for crisp visual separation
+            ax.set_xticks(np.arange(-0.5, n_cls, 1), minor=True)
+            ax.set_yticks(np.arange(-0.5, n_cls, 1), minor=True)
+            ax.grid(which="minor", color=border_col, linestyle="-", linewidth=0.6, alpha=0.45)
+            ax.tick_params(which="minor", bottom=False, left=False)
+
+            thresh = vmax * 0.50
             for i in range(n_cls):
                 for j in range(n_cls):
-                    val = mat[i, j]
-                    cell_txt = f"{val:.1f}%" if self._chart_mode == "normalized" else f"{int(round(val))}"
+                    val = float(mat[i, j])
+                    is_zero = (raw_cm[i, j] == 0) if chart_mode == "normalized" else (int(round(val)) == 0)
+                    if is_zero:
+                        txt_color = "#64748b"
+                        txt_alpha = 0.50
+                        fw = "normal"
+                    elif val > thresh:
+                        txt_color = "#ffffff"
+                        txt_alpha = 1.0
+                        fw = "bold" if i == j else "normal"
+                    else:
+                        txt_color = "#0f172a"
+                        txt_alpha = 1.0
+                        fw = "bold" if i == j else "normal"
                     ax.text(
                         j,
                         i,
-                        cell_txt,
+                        cell_texts[i][j],
                         ha="center",
                         va="center",
-                        color="#ffffff" if val > thresh else "#0f172a",
+                        color=txt_color,
+                        alpha=txt_alpha,
                         fontsize=ann_fs,
-                        fontweight="bold" if i == j else "normal",
+                        fontweight=fw,
                     )
 
             for sp in ax.spines.values():
@@ -1867,7 +2153,7 @@ class InferenceTab(ctk.CTkFrame):
             ax.set_ylabel("Score (%)", color=muted_col, fontsize=9, fontweight="bold")
             ax.set_ylim(0, 108)
             ax.set_xticks(x)
-            ax.set_xticklabels(labels, rotation=32, ha="right", color=text_col, fontsize=8)
+            ax.set_xticklabels(labels, rotation=32, ha="right", rotation_mode="anchor", color=text_col, fontsize=8)
             ax.tick_params(axis="y", colors=muted_col, labelsize=8)
             ax.grid(True, axis="y", color=border_col, alpha=0.45, linestyle="--", linewidth=0.7)
             leg = ax.legend(loc="upper right", fontsize=8, frameon=True, facecolor=panel_bg, edgecolor=border_col)
@@ -1878,7 +2164,171 @@ class InferenceTab(ctk.CTkFrame):
             for sp in ("bottom", "left"):
                 ax.spines[sp].set_color(border_col)
 
+    def _redraw_evaluation_chart(self):
+        if self.fig is None or self.canvas is None:
+            return
+        self._render_chart_on_figure(self.fig, self._last_eval_result, self._chart_mode)
         self.canvas.draw_idle()
+
+    def _open_expanded_chart_dialog(self):
+        """Open a large resizable window displaying the active evaluation chart."""
+        if self._last_eval_result is None:
+            return
+
+        dlg = self._expanded_chart_dialog
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.deiconify()
+                    dlg.lift()
+                    dlg.focus_set()
+                    self._redraw_expanded_chart_dialog()
+                    return
+            except Exception:
+                pass
+            self._expanded_chart_dialog = None
+
+        import matplotlib
+
+        matplotlib.use("TkAgg")
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        from matplotlib.figure import Figure
+
+        dlg = ctk.CTkToplevel(self)
+        self._expanded_chart_dialog = dlg
+        dlg.title("Evaluation Visualization — Expanded View")
+        T.fit_window_to_screen(dlg, 960, 740, min_w=640, min_h=480, parent=self.winfo_toplevel())
+        dlg.configure(fg_color=T.BACKGROUND)
+
+        top_bar = ctk.CTkFrame(dlg, fg_color=T.PANEL, height=44, corner_radius=8, border_width=1, border_color=T.BORDER)
+        top_bar.pack(fill="x", padx=12, pady=(12, 6))
+        top_bar.pack_propagate(False)
+
+        ctk.CTkLabel(
+            top_bar,
+            text="EVALUATION VISUALIZATION",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=T.TEXT,
+        ).pack(side="left", padx=12)
+
+        ctk.CTkButton(
+            top_bar,
+            text="Save PNG",
+            width=84,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=T.PRIMARY,
+            hover_color=T.PRIMARY_HOVER,
+            text_color=T.ON_ACCENT,
+            command=self._save_chart_png,
+        ).pack(side="right", padx=(6, 10))
+
+        mode_map = {"counts": "CM (Counts)", "normalized": "CM (%)", "bars": "Per-Class Bars"}
+
+        def _on_dlg_mode(choice: str):
+            self._on_chart_mode_changed(choice)
+            self.seg_chart_mode.set(choice)
+            self._redraw_expanded_chart_dialog()
+
+        seg_dlg = ctk.CTkSegmentedButton(
+            top_bar,
+            values=["CM (Counts)", "CM (%)", "Per-Class Bars"],
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=T.SURFACE,
+            selected_color=T.PRIMARY,
+            selected_hover_color=T.PRIMARY_HOVER,
+            unselected_color=T.SURFACE,
+            unselected_hover_color=T.BORDER,
+            text_color=T.TEXT,
+            command=_on_dlg_mode,
+        )
+        seg_dlg.set(mode_map.get(self._chart_mode, "CM (Counts)"))
+        seg_dlg.pack(side="right", padx=6)
+
+        host = ctk.CTkFrame(dlg, fg_color=T.PANEL, corner_radius=10, border_width=1, border_color=T.BORDER)
+        host.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
+        dlg_fig = Figure(figsize=(8.8, 6.2), dpi=100, facecolor=T.resolve(T.PANEL), layout="constrained")
+        dlg_canvas = FigureCanvasTkAgg(dlg_fig, master=host)
+        dlg_canvas.get_tk_widget().pack(fill="both", expand=True, padx=8, pady=8)
+
+        dlg._chart_fig = dlg_fig
+        dlg._chart_canvas = dlg_canvas
+        dlg._seg_mode = seg_dlg
+        dlg._syncing = False
+        dlg._resize_id = None
+
+        def _sync_dlg_fig():
+            dlg._resize_id = None
+            if getattr(dlg, "_syncing", False) or not dlg.winfo_exists():
+                return
+            hw = int(host.winfo_width()) - 16
+            hh = int(host.winfo_height()) - 16
+            if hw <= 40 or hh <= 40:
+                return
+            dpival = float(getattr(dlg_fig, "dpi", 100.0) or 100.0)
+            cur_w = dlg_fig.get_figwidth() * dpival
+            cur_h = dlg_fig.get_figheight() * dpival
+            if abs(cur_w - hw) <= 4 and abs(cur_h - hh) <= 4:
+                return
+            dlg._syncing = True
+            try:
+                evt = type("_ResizeEvt", (), {"width": hw, "height": hh})()
+                dlg_canvas.resize(evt)
+                self._redraw_expanded_chart_dialog()
+            except Exception:
+                pass
+            finally:
+                dlg._syncing = False
+
+        def _on_host_cfg(_e=None):
+            if dlg._resize_id is not None:
+                try:
+                    dlg.after_cancel(dlg._resize_id)
+                except Exception:
+                    pass
+            if dlg.winfo_exists():
+                dlg._resize_id = dlg.after(40, _sync_dlg_fig)
+
+        host.bind("<Configure>", _on_host_cfg)
+
+        def _on_close_dlg():
+            if dlg._resize_id is not None:
+                try:
+                    dlg.after_cancel(dlg._resize_id)
+                except Exception:
+                    pass
+                dlg._resize_id = None
+            self._expanded_chart_dialog = None
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_close_dlg)
+        self._redraw_expanded_chart_dialog()
+
+    def _redraw_expanded_chart_dialog(self):
+        dlg = self._expanded_chart_dialog
+        if dlg is None:
+            return
+        try:
+            if not dlg.winfo_exists():
+                self._expanded_chart_dialog = None
+                return
+            dlg_fig = getattr(dlg, "_chart_fig", None)
+            dlg_canvas = getattr(dlg, "_chart_canvas", None)
+            seg_dlg = getattr(dlg, "_seg_mode", None)
+            if dlg_fig is None or dlg_canvas is None:
+                return
+            if seg_dlg is not None:
+                mode_map = {"counts": "CM (Counts)", "normalized": "CM (%)", "bars": "Per-Class Bars"}
+                seg_dlg.set(mode_map.get(self._chart_mode, "CM (Counts)"))
+            self._render_chart_on_figure(dlg_fig, self._last_eval_result, self._chart_mode)
+            dlg_canvas.draw_idle()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Export Helpers

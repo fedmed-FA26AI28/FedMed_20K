@@ -8,42 +8,67 @@ import json
 import math
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torchvision.transforms as transforms
-from medmnist import INFO
-from PIL import Image
-from sklearn.metrics import confusion_matrix, precision_recall_fscore_support
-from torch.utils.data import DataLoader
-
-from datasets.medmnist_code import (
-    SUPPORTED_DATASETS,
-    get_medmnist_datasets,
-    parse_image_size,
-)
-from models.baseline_bn import BaselineBN
-from models.factory import count_parameters, get_model
-from models.multi_bn import (
-    DEFAULT_ROUTING_MODE,
-    ROUTING_MODES,
-    MultiBNWrapper,
-    is_multi_bn_checkpoint,
-    sort_client_ids,
-)
+from utils.image_size import SUPPORTED_DATASETS, parse_image_size
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+DEFAULT_ROUTING_MODE = "min_entropy"
 
 _BASELINE_BN_ALIASES = frozenset(
     {"baseline_bn", "baselinecnn_bn", "baseline_cnn_bn", "classic_bn", "paper_bn"}
 )
+
+DATASET_N_CHANNELS: Dict[str, int] = {
+    "bloodmnist": 3,
+    "pathmnist": 3,
+    "organamnist": 1,
+}
+
+FULL_CLASS_NAMES: Dict[str, List[str]] = {
+    "bloodmnist": [
+        "Basophil",
+        "Eosinophil",
+        "Erythroblast",
+        "Immature granulocytes(myelocytes, metamyelocytes and promyelocytes)",
+        "Lymphocyte",
+        "Monocyte",
+        "Neutrophil",
+        "Platelet",
+    ],
+    "pathmnist": [
+        "Adipose",
+        "Background",
+        "Debris",
+        "Lymphocytes",
+        "Mucus",
+        "Smooth muscle",
+        "Normal colon mucosa",
+        "Cancer-associated stroma",
+        "Colorectal adenocarcinoma epithelium",
+    ],
+    "organamnist": [
+        "Bladder",
+        "Femur-left",
+        "Femur-right",
+        "Heart",
+        "Kidney-left",
+        "Kidney-right",
+        "Liver",
+        "Lung-left",
+        "Lung-right",
+        "Pancreas",
+        "Spleen",
+    ],
+}
+
+_IMG_SIZE_PATH_RE = re.compile(r"(?:^|[_/\-])(224|128|64|28)x\1(?:$|[_/\-])")
 
 CLASS_COUNT_TO_DATASET: Dict[int, str] = {
     8: "bloodmnist",
@@ -108,6 +133,7 @@ class CheckpointInfo:
     modified_str: str
     dataset_hint: Optional[str] = None
     model_hint: Optional[str] = None
+    img_size_hint: Optional[int] = None
 
 
 @dataclass
@@ -184,6 +210,10 @@ class DatasetEvaluationResult:
 def get_dataset_n_channels(dataset_name: str) -> int:
     """Return expected raw channel count for a MedMNIST dataset (1 for grayscale, 3 for RGB)."""
     ds = str(dataset_name or "").lower().strip()
+    if ds in DATASET_N_CHANNELS:
+        return DATASET_N_CHANNELS[ds]
+    from medmnist import INFO
+
     if ds in INFO:
         return int(INFO[ds].get("n_channels", 3))
     return 3
@@ -192,10 +222,18 @@ def get_dataset_n_channels(dataset_name: str) -> int:
 def get_class_names(dataset_name: str, num_classes: Optional[int] = None) -> Tuple[List[str], List[str]]:
     """Return (full_names, short_names) ordered by class index 0..C-1."""
     ds = str(dataset_name or "").lower().strip()
-    if ds in INFO:
-        label_map = INFO[ds].get("label", {})
-        ordered_keys = sorted(label_map.keys(), key=lambda k: int(k))
-        full_names = [str(label_map[k]).capitalize() for k in ordered_keys]
+    full_names: Optional[List[str]] = None
+    if ds in FULL_CLASS_NAMES:
+        full_names = list(FULL_CLASS_NAMES[ds])
+    else:
+        from medmnist import INFO
+
+        if ds in INFO:
+            label_map = INFO[ds].get("label", {})
+            ordered_keys = sorted(label_map.keys(), key=lambda k: int(k))
+            full_names = [str(label_map[k]).capitalize() for k in ordered_keys]
+
+    if full_names is not None:
         if num_classes is None or len(full_names) == int(num_classes):
             short_names = list(SHORT_CLASS_NAMES.get(ds, full_names))
             if len(short_names) != len(full_names):
@@ -210,7 +248,10 @@ def get_class_names(dataset_name: str, num_classes: Optional[int] = None) -> Tup
     return fallback, list(fallback)
 
 
-def _read_sibling_fl_results_meta(ckpt_path: Path) -> Dict[str, Any]:
+def _read_sibling_fl_results_meta(
+    ckpt_path: Path,
+    meta_cache: Optional[Dict[Path, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Read dataset/model/img_size hints from sibling fl_results.json or centralized_results.json."""
     candidate_parents: List[Path] = []
     cur = ckpt_path.parent
@@ -222,6 +263,13 @@ def _read_sibling_fl_results_meta(ckpt_path: Path) -> Dict[str, Any]:
         cur = cur.parent
 
     for parent in candidate_parents:
+        if meta_cache is not None and parent in meta_cache:
+            cached = meta_cache[parent]
+            if cached:
+                return cached
+            continue
+
+        found_meta: Dict[str, Any] = {}
         for fname in ("fl_results.json", "centralized_results.json"):
             candidate = parent / fname
             if not candidate.is_file():
@@ -242,11 +290,15 @@ def _read_sibling_fl_results_meta(ckpt_path: Path) -> Dict[str, Any]:
                 meta = data.get("metadata")
                 if isinstance(meta, dict):
                     merged.update(meta)
-                if merged:
-                    return merged
-                return data
+                found_meta = merged if merged else data
+                break
             except Exception:
                 pass
+
+        if meta_cache is not None:
+            meta_cache[parent] = found_meta
+        if found_meta:
+            return found_meta
     return {}
 
 
@@ -270,6 +322,14 @@ def _infer_model_from_path(ckpt_path: Path) -> Optional[str]:
     return None
 
 
+def _infer_img_size_from_path(ckpt_path: Path) -> Optional[int]:
+    joined = "/".join(part.lower() for part in ckpt_path.parts)
+    match = _IMG_SIZE_PATH_RE.search(joined)
+    if match:
+        return int(match.group(1))
+    return None
+
+
 def _categorize_checkpoint_path(rel_path: Path) -> str:
     parts = [p.lower() for p in rel_path.parts]
     if not parts:
@@ -289,60 +349,92 @@ def discover_checkpoints(results_dir: Optional[Union[str, Path]] = None) -> List
         return []
 
     found: List[CheckpointInfo] = []
-    for root, _, files in os.walk(base_dir):
-        root_path = Path(root)
-        for fname in files:
-            lower = fname.lower()
-            if ".tmp" in lower or lower.endswith(".tmp"):
-                continue
-            if not (lower.endswith(".pth") or lower == "latest_state.pt"):
-                continue
+    meta_cache: Dict[Path, Dict[str, Any]] = {}
+    stack: List[str] = [str(base_dir)]
 
-            full_path = root_path / fname
-            try:
-                stat = full_path.stat()
-            except OSError:
-                continue
+    while stack:
+        cur_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                            continue
+                    except OSError:
+                        continue
 
-            try:
-                rel = full_path.relative_to(base_dir)
-                display = rel.as_posix()
-                category = _categorize_checkpoint_path(rel)
-            except ValueError:
-                display = full_path.name
-                category = "other"
+                    lower = entry.name.lower()
+                    if ".tmp" in lower:
+                        continue
+                    if not (lower.endswith(".pth") or lower == "latest_state.pt"):
+                        continue
 
-            sibling_meta = _read_sibling_fl_results_meta(full_path)
-            ds_hint = sibling_meta.get("dataset") or _infer_dataset_from_path(full_path)
-            if isinstance(ds_hint, str):
-                ds_hint = ds_hint.lower().strip()
-                if ds_hint not in SUPPORTED_DATASETS:
-                    ds_hint = None
+                    try:
+                        stat = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
 
-            model_hint = sibling_meta.get("model") or sibling_meta.get("model_name") or _infer_model_from_path(full_path)
-            modified_str = datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
+                    full_path = Path(entry.path)
+                    try:
+                        rel = full_path.relative_to(base_dir)
+                        display = rel.as_posix()
+                        category = _categorize_checkpoint_path(rel)
+                    except ValueError:
+                        display = full_path.name
+                        category = "other"
 
-            found.append(
-                CheckpointInfo(
-                    path=str(full_path.resolve()),
-                    display_name=display,
-                    category=category,
-                    size_kb=round(stat.st_size / 1024.0, 1),
-                    mtime=float(stat.st_mtime),
-                    modified_str=modified_str,
-                    dataset_hint=ds_hint,
-                    model_hint=model_hint,
-                )
-            )
+                    ds_hint = _infer_dataset_from_path(full_path)
+                    model_hint = _infer_model_from_path(full_path)
+                    img_size_hint = _infer_img_size_from_path(full_path)
+
+                    if ds_hint is None or model_hint is None:
+                        sibling_meta = _read_sibling_fl_results_meta(full_path, meta_cache=meta_cache)
+                        if ds_hint is None:
+                            raw_ds = sibling_meta.get("dataset")
+                            if isinstance(raw_ds, str):
+                                cand_ds = raw_ds.lower().strip()
+                                if cand_ds in SUPPORTED_DATASETS:
+                                    ds_hint = cand_ds
+                        if model_hint is None:
+                            model_hint = sibling_meta.get("model") or sibling_meta.get("model_name")
+                        if img_size_hint is None:
+                            cand_sz = sibling_meta.get("img_size") or sibling_meta.get("image_size")
+                            if cand_sz is not None:
+                                try:
+                                    img_size_hint = parse_image_size(cand_sz)
+                                except ValueError:
+                                    pass
+
+                    modified_str = datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
+
+                    found.append(
+                        CheckpointInfo(
+                            path=str(full_path.resolve()),
+                            display_name=display,
+                            category=category,
+                            size_kb=round(stat.st_size / 1024.0, 1),
+                            mtime=float(stat.st_mtime),
+                            modified_str=modified_str,
+                            dataset_hint=ds_hint,
+                            model_hint=model_hint,
+                            img_size_hint=img_size_hint,
+                        )
+                    )
+        except OSError:
+            continue
 
     found.sort(key=lambda item: item.mtime, reverse=True)
     return found
 
 
-def extract_state_dict_and_meta(raw_obj: Any) -> Tuple[Dict[str, torch.Tensor], str, Dict[str, Any]]:
+def extract_state_dict_and_meta(raw_obj: Any) -> Tuple[Dict[str, Any], str, Dict[str, Any]]:
     """Unwrap raw state_dict, latest_state.pt, Multi-BN, or wrapped checkpoint dictionaries."""
     if not isinstance(raw_obj, dict):
         raise ValueError(f"Unsupported checkpoint payload type: {type(raw_obj).__name__}")
+
+    import torch
+    from models.multi_bn import is_multi_bn_checkpoint
 
     meta_keys = (
         "wrapper_type",
@@ -389,6 +481,13 @@ def extract_state_dict_and_meta(raw_obj: Any) -> Tuple[Dict[str, torch.Tensor], 
 
 def _inspect_loaded_checkpoint(ckpt_path: Path, raw: Any) -> CheckpointInspection:
     """Inspect an already-loaded checkpoint payload for architecture, class count, Multi-BN, and dataset hints."""
+    from models.multi_bn import (
+        DEFAULT_ROUTING_MODE as _MBN_DEFAULT_MODE,
+        ROUTING_MODES,
+        is_multi_bn_checkpoint,
+        sort_client_ids,
+    )
+
     sd, ckpt_format, extra_meta = extract_state_dict_and_meta(raw)
 
     keys = list(sd.keys())
@@ -445,7 +544,12 @@ def _inspect_loaded_checkpoint(ckpt_path: Path, raw: Any) -> CheckpointInspectio
     for cand in (extra_meta.get("dataset"), sibling_meta.get("dataset"), _infer_dataset_from_path(ckpt_path)):
         if isinstance(cand, str) and cand.lower().strip() in SUPPORTED_DATASETS:
             ds_cand = cand.lower().strip()
-            expected_cls = len(INFO[ds_cand]["label"])
+            if ds_cand in FULL_CLASS_NAMES:
+                expected_cls = len(FULL_CLASS_NAMES[ds_cand])
+            else:
+                from medmnist import INFO
+
+                expected_cls = len(INFO[ds_cand]["label"])
             if expected_cls == num_classes:
                 inferred_ds = ds_cand
                 break
@@ -463,6 +567,7 @@ def _inspect_loaded_checkpoint(ckpt_path: Path, raw: Any) -> CheckpointInspectio
             extra_meta.get("image_size"),
             sibling_meta.get("img_size"),
             sibling_meta.get("image_size"),
+            _infer_img_size_from_path(ckpt_path),
         ):
             if cand_sz is not None:
                 try:
@@ -479,11 +584,11 @@ def _inspect_loaded_checkpoint(ckpt_path: Path, raw: Any) -> CheckpointInspectio
     multi_bn = is_multi_bn_checkpoint(raw)
     bn_client_ids: List[str] = []
     num_bn_clients = 0
-    default_routing_mode = DEFAULT_ROUTING_MODE
+    default_routing_mode = _MBN_DEFAULT_MODE
     if multi_bn:
         bn_client_ids = sort_client_ids(raw["client_bn_states"].keys())
         num_bn_clients = len(bn_client_ids)
-        raw_mode = str(raw.get("default_routing_mode", DEFAULT_ROUTING_MODE)).lower().strip()
+        raw_mode = str(raw.get("default_routing_mode", _MBN_DEFAULT_MODE)).lower().strip()
         if raw_mode in ROUTING_MODES:
             default_routing_mode = raw_mode
 
@@ -511,11 +616,15 @@ def inspect_checkpoint(checkpoint_path: Union[str, Path]) -> CheckpointInspectio
     if not ckpt_path.is_file():
         raise FileNotFoundError(f"Checkpoint file not found: {ckpt_path}")
 
+    import torch
+
     raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     return _inspect_loaded_checkpoint(ckpt_path, raw)
 
 
-def _resolve_torch_device(device: str = "auto") -> torch.device:
+def _resolve_torch_device(device: str = "auto") -> Any:
+    import torch
+
     req = str(device or "auto").lower().strip()
     if req == "cuda":
         if not torch.cuda.is_available():
@@ -531,8 +640,8 @@ class ModelInferenceEngine:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self.model: Optional[nn.Module] = None
-        self.device: torch.device = torch.device("cpu")
+        self.model: Optional[Any] = None
+        self.device: Any = None
         self.loaded_path: Optional[str] = None
         self.inspection: Optional[CheckpointInspection] = None
         self.model_name: Optional[str] = None
@@ -543,6 +652,9 @@ class ModelInferenceEngine:
 
     def is_loaded(self) -> bool:
         return self.model is not None and self.inspection is not None
+
+    def is_multi_bn(self) -> bool:
+        return bool(self.inspection is not None and self.inspection.is_multi_bn)
 
     def load_model(
         self,
@@ -557,6 +669,12 @@ class ModelInferenceEngine:
         ckpt_path = Path(checkpoint_path).expanduser().resolve()
         if not ckpt_path.is_file():
             raise FileNotFoundError(f"Checkpoint file not found: {ckpt_path}")
+
+        import torch
+        from models.baseline_bn import BaselineBN
+        from models.factory import count_parameters, get_model
+        from models.multi_bn import MultiBNWrapper, is_multi_bn_checkpoint
+
         raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
         sd, _, _ = extract_state_dict_and_meta(raw)
         inspection = _inspect_loaded_checkpoint(ckpt_path, raw)
@@ -578,7 +696,7 @@ class ModelInferenceEngine:
             resolved_model = "mobilenet_v3_small"
 
         if resolved_model in _BASELINE_BN_ALIASES and inspection.include_fc_bn:
-            base_model: nn.Module = BaselineBN(
+            base_model = BaselineBN(
                 num_classes=inspection.num_classes,
                 in_channels=inspection.in_channels,
                 input_size=(resolved_size, resolved_size),
@@ -596,7 +714,7 @@ class ModelInferenceEngine:
 
         if is_multi_bn_checkpoint(raw):
             use_mode = routing_mode if routing_mode is not None else inspection.default_routing_mode
-            model: nn.Module = MultiBNWrapper(
+            model: Any = MultiBNWrapper(
                 base_model=base_model,
                 client_bn_states=raw["client_bn_states"],
                 routing_mode=use_mode,
@@ -649,6 +767,8 @@ class ModelInferenceEngine:
         routing_mode: str,
     ) -> Dict[str, Any]:
         """Update routing mode on an active MultiBNWrapper model."""
+        from models.multi_bn import MultiBNWrapper
+
         with self._lock:
             if not isinstance(self.model, MultiBNWrapper):
                 raise RuntimeError("Currently loaded model is not a MultiBNWrapper.")
@@ -658,8 +778,11 @@ class ModelInferenceEngine:
             }
 
     @staticmethod
-    def load_image_file(path: Union[str, Path]) -> Image.Image:
+    def load_image_file(path: Union[str, Path]) -> Any:
         """Load a standard image file or .npy array into a detached PIL Image."""
+        import numpy as np
+        from PIL import Image
+
         img_path = Path(path).expanduser().resolve()
         if not img_path.is_file():
             raise FileNotFoundError(f"Image file not found: {img_path}")
@@ -686,11 +809,14 @@ class ModelInferenceEngine:
 
     @staticmethod
     def preprocess_pil_image(
-        pil_img: Image.Image,
+        pil_img: Any,
         dataset_name: str,
         img_size: Union[int, str] = 28,
-    ) -> torch.Tensor:
+    ) -> Any:
         """Apply the deterministic MedMNIST validation/test preprocessing transform."""
+        import torchvision.transforms as transforms
+        from PIL import Image
+
         resolved_size = parse_image_size(img_size)
         n_channels = get_dataset_n_channels(dataset_name)
         target_mode = "L" if n_channels == 1 else "RGB"
@@ -710,9 +836,16 @@ class ModelInferenceEngine:
         if not self.is_loaded() or self.inspection is None:
             raise RuntimeError("No model is loaded. Please load a trained checkpoint first.")
         ds = str(dataset_name or self.dataset_name or "").lower().strip()
-        if ds not in SUPPORTED_DATASETS or ds not in INFO:
+        if ds not in SUPPORTED_DATASETS:
             raise ValueError(f"Unsupported dataset '{dataset_name}'. Expected one of: {SUPPORTED_DATASETS}")
-        ds_classes = len(INFO[ds]["label"])
+        if ds in FULL_CLASS_NAMES:
+            ds_classes = len(FULL_CLASS_NAMES[ds])
+        else:
+            from medmnist import INFO
+
+            if ds not in INFO:
+                raise ValueError(f"Unsupported dataset '{dataset_name}'. Expected one of: {SUPPORTED_DATASETS}")
+            ds_classes = len(INFO[ds]["label"])
         if ds_classes != self.inspection.num_classes:
             raise ValueError(
                 f"Class count mismatch: loaded model outputs {self.inspection.num_classes} classes, "
@@ -735,12 +868,17 @@ class ModelInferenceEngine:
 
     def predict_image(
         self,
-        image_source: Union[str, Path, Image.Image],
+        image_source: Union[str, Path, Any],
         dataset_name: Optional[str] = None,
         img_size: Optional[Union[int, str]] = None,
         routing_mode: Optional[str] = None,
     ) -> SinglePredictionResult:
         """Run single-image inference and return ranked probabilities across all classes."""
+        import numpy as np
+        import torch
+        from PIL import Image
+        from models.multi_bn import MultiBNWrapper
+
         ds = self._validate_dataset_class_match(dataset_name or self.dataset_name or "")
         resolved_size = self._validate_img_size_match(img_size)
 
@@ -827,8 +965,13 @@ class ModelInferenceEngine:
         split: str = "val",
         index: Optional[int] = None,
         img_size: Union[int, str] = 28,
-    ) -> Tuple[Image.Image, int, int, int]:
+    ) -> Tuple[Any, int, int, int]:
         """Fetch a raw PIL image and integer ground-truth label from MedMNIST split."""
+        import medmnist as _medmnist
+        import numpy as np
+        from medmnist import INFO
+        from PIL import Image
+
         ds = str(dataset_name or "").lower().strip()
         if ds not in SUPPORTED_DATASETS or ds not in INFO:
             raise ValueError(f"Unsupported dataset '{dataset_name}'. Expected one of: {SUPPORTED_DATASETS}")
@@ -838,8 +981,6 @@ class ModelInferenceEngine:
         key = (ds, split_clean, resolved_size)
         raw_ds = self._raw_datasets.get(key)
         if raw_ds is None:
-            import medmnist as _medmnist
-
             info = INFO[ds]
             data_cls = getattr(_medmnist, info["python_class"])
             raw_ds = data_cls(split=split_clean, transform=None, download=True, size=resolved_size, mmap_mode="r")
@@ -865,6 +1006,15 @@ class ModelInferenceEngine:
         routing_mode: Optional[str] = None,
     ) -> DatasetEvaluationResult:
         """Evaluate loaded model across the entire validation (or test) split."""
+        import numpy as np
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from sklearn.metrics import confusion_matrix, precision_recall_fscore_support
+        from torch.utils.data import DataLoader
+
+        from datasets.medmnist_code import get_medmnist_datasets
+        from models.multi_bn import ROUTING_MODES, MultiBNWrapper
         ds = self._validate_dataset_class_match(dataset_name)
         resolved_size = self._validate_img_size_match(img_size)
         assert self.inspection is not None and self.model is not None and self.loaded_path is not None

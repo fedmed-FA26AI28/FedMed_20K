@@ -5,7 +5,7 @@ Captures, processes, and exports:
    - client_round_metrics.csv: Per-client round-by-round time, loss, accuracy, resource stats.
    - client_epoch_metrics.csv: Granular per-epoch execution time, loss, accuracy per client.
    - round_metrics.csv: Server-level round latency, straggler delay, communication volume, global metrics.
-2. Publication-grade comparison plots:
+2. Comparison plots:
    - client_training_time_comparison.png: Per-client training times & straggler latency per round.
    - client_epoch_time_comparison.png: Epoch execution times across clients and device classes.
    - fl_training_curves.png: Convergence curves (global eval vs client training).
@@ -2507,7 +2507,7 @@ class FLMetricsRecorder:
 
             sec4_rows.extend([
                 ("Output Data Formats", "3 CSV tables (Client, Epoch, Round) + fl_results.json"),
-                ("Comparison Visualizations", "5 publication-quality PNG charts + Summary Card"),
+                ("Comparison Visualizations", "5 PNG charts + Summary Card"),
             ])
 
             sections = [
@@ -2889,7 +2889,7 @@ class FLMetricsRecorder:
             return None
 
     def plot_parameter_changes(self, save_dir: str) -> Optional[str]:
-        """Generate a 4-panel publication-grade plot of parameter updates and client weight drift."""
+        """Generate a 4-panel plot of parameter updates and client weight drift."""
         if not self.parameter_round_records:
             return None
 

@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Tuple, Any, Optional
 
-from datasets.medmnist_code import parse_image_size
+from utils.image_size import parse_image_size
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 

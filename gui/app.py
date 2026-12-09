@@ -27,14 +27,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from gui import theme as T
 from gui.components.server_tab import ServerTab
-from gui.components.client_tab import ClientTab
 from gui.components.client_telemetry_table import ClientTelemetryTable
-from gui.components.analytics_tab import AnalyticsTab
-from gui.components.inference_tab import InferenceTab
-from gui.components.settings_tab import SettingsTab
-from gui.components.plot_canvas import DualMetricPlotCanvas
-from gui.components.log_console import LiveLogConsole
-from gui.components.log_console_dialog import LiveLogConsoleDialog
 from gui.components.hardware_monitor import HardwareMonitorWidget
 from gui.runners.process_runner import SubprocessRunner
 from gui.runners.metric_parser import MetricStreamParser
@@ -334,17 +327,17 @@ class FLOrchestratorDashboard(ctk.CTk):
         # 2B. 4-CARD KPI METRICS ROW
         self._build_kpi_row()
 
-        # 2C. WORKSPACES (Server, Client, Analytics, Inference, Settings)
+        # 2C. WORKSPACES (Server built eagerly; Client/Analytics/Inference/Settings built lazily on first open)
         self.workspace_body = ctk.CTkFrame(self.main_container, fg_color="transparent")
         self.workspace_body.pack(fill="both", expand=True, padx=16, pady=(0, 12))
 
         self._build_server_workspace()
-        self._build_client_workspace()
-        self._build_analytics_workspace()
-        self._build_inference_workspace()
-        self._build_settings_workspace()
+        self.workspace_client = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
+        self.workspace_analytics = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
+        self.workspace_inference = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
+        self.workspace_settings = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
 
-        # Bind reactive listeners to input fields for instant KPI updates
+        # Bind reactive listeners to server input fields for instant KPI updates
         self._bind_kpi_reactive_inputs()
 
         # Initial view
@@ -359,11 +352,11 @@ class FLOrchestratorDashboard(ctk.CTk):
         lbl = ctk.CTkLabel(self.server_ribbon, text="Host IP:", font=ctk.CTkFont(size=11, weight="bold"), text_color=T.MUTED)
         lbl.pack(side="left", padx=(4, 4))
 
-        self.server_ip_list = get_local_ip_addresses()
+        self.server_ip_list = [("Loopback (Local Only)", "127.0.0.1")]
         ip_options = [f"{label} ({ip})" for label, ip in self.server_ip_list]
         self.cmb_server_ip = ctk.CTkComboBox(
             self.server_ribbon,
-            values=ip_options if ip_options else ["127.0.0.1"],
+            values=ip_options,
             width=210,
             height=28,
             font=ctk.CTkFont(size=11),
@@ -371,7 +364,31 @@ class FLOrchestratorDashboard(ctk.CTk):
             border_color=T.BORDER,
             text_color=T.TEXT,
         )
+        self.cmb_server_ip.set(ip_options[0])
         self.cmb_server_ip.pack(side="left", padx=4)
+
+        def _load_ips():
+            try:
+                ips = get_local_ip_addresses()
+            except Exception:
+                return
+            if not ips:
+                return
+
+            def _apply_ips():
+                if getattr(self, "_closing", False) or not hasattr(self, "cmb_server_ip"):
+                    return
+                cur_val = self.cmb_server_ip.get()
+                opts = [f"{label} ({ip})" for label, ip in ips]
+                self.server_ip_list = ips
+                self.cmb_server_ip.configure(values=opts)
+                if cur_val == ip_options[0] or cur_val not in opts:
+                    self.cmb_server_ip.set(opts[0])
+                self._sync_kpi_display()
+
+            self._run_on_main_thread(_apply_ips)
+
+        threading.Thread(target=_load_ips, daemon=True).start()
 
         lbl_port = ctk.CTkLabel(self.server_ribbon, text="Port:", font=ctk.CTkFont(size=11, weight="bold"), text_color=T.MUTED)
         lbl_port.pack(side="left", padx=(6, 2))
@@ -532,6 +549,10 @@ class FLOrchestratorDashboard(ctk.CTk):
             if widget and hasattr(widget, "bind"):
                 widget.bind("<KeyRelease>", self._sync_kpi_display)
 
+        if hasattr(self, "client_ctrl"):
+            self._bind_client_kpi_reactive_inputs()
+
+    def _bind_client_kpi_reactive_inputs(self):
         for key in ("local_epochs", "client_id"):
             widget = self.client_ctrl.fields.get(key)
             if widget and hasattr(widget, "bind"):
@@ -714,8 +735,16 @@ class FLOrchestratorDashboard(ctk.CTk):
         self._sim_matrix_state = None
         self._sync_kpi_display()
 
+    def _ensure_client_workspace(self):
+        if hasattr(self, "client_ctrl"):
+            return
+        self._build_client_workspace()
+
     def _build_client_workspace(self):
-        self.workspace_client = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
+        from gui.components.client_tab import ClientTab
+
+        if not hasattr(self, "workspace_client") or self.workspace_client is None:
+            self.workspace_client = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
         self.client_ctrl = ClientTab(
             self.workspace_client,
             on_start=self._start_client,
@@ -725,9 +754,14 @@ class FLOrchestratorDashboard(ctk.CTk):
             on_advanced_saved=self._on_subdialog_advanced_saved,
         )
         self.client_ctrl.pack(fill="both", expand=True)
-        self.client_ctrl.set_running_state(False)
+        self.client_ctrl.advanced_config.update(self.server_ctrl.advanced_config)
+        if hasattr(self.client_ctrl, "_on_advanced_saved"):
+            self.client_ctrl._on_advanced_saved(self.server_ctrl.advanced_config, notify_parent=False)
+        self.client_ctrl.set_running_state(self.client_runner.is_running())
+        self._bind_client_kpi_reactive_inputs()
 
     def _toggle_live_console(self):
+        self._ensure_analytics_workspace()
         if hasattr(self, "live_console_dialog") and self.live_console_dialog is not None:
             self.live_console_dialog.toggle()
 
@@ -755,8 +789,17 @@ class FLOrchestratorDashboard(ctk.CTk):
         if hasattr(self, "analytics_tab"):
             self.analytics_tab._on_source_switch(choice)
 
+    def _ensure_analytics_workspace(self):
+        if hasattr(self, "analytics_tab"):
+            return
+        self._build_analytics_workspace()
+
     def _build_analytics_workspace(self):
-        self.workspace_analytics = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
+        from gui.components.analytics_tab import AnalyticsTab
+        from gui.components.log_console_dialog import LiveLogConsoleDialog
+
+        if not hasattr(self, "workspace_analytics") or self.workspace_analytics is None:
+            self.workspace_analytics = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
         self.live_console_dialog = LiveLogConsoleDialog(
             self,
             on_source_change=self._on_console_source_changed,
@@ -775,16 +818,32 @@ class FLOrchestratorDashboard(ctk.CTk):
         self.server_console = self.analytics_tab.console
         self.client_console = self.analytics_tab.console
 
+    def _ensure_inference_workspace(self):
+        if hasattr(self, "inference_tab"):
+            return
+        self._build_inference_workspace()
+
     def _build_inference_workspace(self):
-        self.workspace_inference = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
+        from gui.components.inference_tab import InferenceTab
+
+        if not hasattr(self, "workspace_inference") or self.workspace_inference is None:
+            self.workspace_inference = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
         self.inference_tab = InferenceTab(
             self.workspace_inference,
             on_state_change=self._sync_kpi_display,
         )
         self.inference_tab.pack(fill="both", expand=True)
 
+    def _ensure_settings_workspace(self):
+        if hasattr(self, "settings_tab"):
+            return
+        self._build_settings_workspace()
+
     def _build_settings_workspace(self):
-        self.workspace_settings = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
+        from gui.components.settings_tab import SettingsTab
+
+        if not hasattr(self, "workspace_settings") or self.workspace_settings is None:
+            self.workspace_settings = ctk.CTkFrame(self.workspace_body, fg_color="transparent")
         self.settings_tab = SettingsTab(
             self.workspace_settings,
             current_config=self.server_ctrl.advanced_config,
@@ -794,21 +853,23 @@ class FLOrchestratorDashboard(ctk.CTk):
 
     def _on_subdialog_advanced_saved(self, new_cfg: Dict[str, Any]):
         self.server_ctrl.advanced_config.update(new_cfg)
-        self.client_ctrl.advanced_config.update(new_cfg)
+        if hasattr(self, "client_ctrl"):
+            self.client_ctrl.advanced_config.update(new_cfg)
+            if hasattr(self.client_ctrl, "_on_advanced_saved"):
+                self.client_ctrl._on_advanced_saved(new_cfg, notify_parent=False)
         if hasattr(self.server_ctrl, "_on_advanced_saved"):
             self.server_ctrl._on_advanced_saved(new_cfg, notify_parent=False)
-        if hasattr(self.client_ctrl, "_on_advanced_saved"):
-            self.client_ctrl._on_advanced_saved(new_cfg, notify_parent=False)
         if hasattr(self, "settings_tab") and hasattr(self.settings_tab, "sync_from_config"):
             self.settings_tab.sync_from_config(new_cfg)
 
     def _on_settings_saved(self, new_cfg: Dict[str, Any]):
         self.server_ctrl.advanced_config.update(new_cfg)
-        self.client_ctrl.advanced_config.update(new_cfg)
         if hasattr(self.server_ctrl, "_on_advanced_saved"):
             self.server_ctrl._on_advanced_saved(new_cfg, notify_parent=False)
-        if hasattr(self.client_ctrl, "_on_advanced_saved"):
-            self.client_ctrl._on_advanced_saved(new_cfg, notify_parent=False)
+        if hasattr(self, "client_ctrl"):
+            self.client_ctrl.advanced_config.update(new_cfg)
+            if hasattr(self.client_ctrl, "_on_advanced_saved"):
+                self.client_ctrl._on_advanced_saved(new_cfg, notify_parent=False)
 
     def _refresh_workspace_state(self):
         self._sync_kpi_display()
@@ -828,6 +889,15 @@ class FLOrchestratorDashboard(ctk.CTk):
 
     def _switch_view(self, mode: str):
         self.active_view = mode
+        if mode == "client":
+            self._ensure_client_workspace()
+        elif mode == "analytics":
+            self._ensure_analytics_workspace()
+        elif mode == "inference":
+            self._ensure_inference_workspace()
+        elif mode == "settings":
+            self._ensure_settings_workspace()
+
         roles = ("server", "client", "analytics", "inference", "settings")
         for role in roles:
             selected = (role == mode)
@@ -864,11 +934,9 @@ class FLOrchestratorDashboard(ctk.CTk):
                 self.client_ribbon.pack_forget()
 
         if mode == "analytics" and hasattr(self, "analytics_tab"):
-            self.analytics_tab.plot_canvas._refresh_plots()
             self.after_idle(self.analytics_tab.plot_canvas._sync_figure_to_host)
         elif mode == "inference" and hasattr(self, "inference_tab"):
-            self.inference_tab.refresh_checkpoints()
-            self.after_idle(self.inference_tab.sync_canvas_layout)
+            self.inference_tab.on_tab_activated()
 
         self._sync_kpi_display()
         self._on_workspace_tab_changed()
@@ -930,8 +998,9 @@ class FLOrchestratorDashboard(ctk.CTk):
         )
         if path and os.path.isfile(path):
             self.active_venv = path
-            self.server_console.append_log(f"[CONFIG] Active interpreter updated to: {path}\n")
-            self.client_console.append_log(f"[CONFIG] Active interpreter updated to: {path}\n")
+            if hasattr(self, "analytics_tab"):
+                self.analytics_tab.append_server_log(f"[CONFIG] Active interpreter updated to: {path}\n")
+                self.analytics_tab.append_client_log(f"[CONFIG] Active interpreter updated to: {path}\n")
 
     def _test_venv(self):
         VenvDiagnosticModal(self, self.active_venv)
@@ -941,6 +1010,7 @@ class FLOrchestratorDashboard(ctk.CTk):
     def _start_server(self, partial_cmd: List[str]):
         import time
 
+        self._ensure_analytics_workspace()
         self._server_start_time = time.time()
         self._sim_matrix_state = None
         python_exe = self.active_venv
@@ -1038,7 +1108,9 @@ class FLOrchestratorDashboard(ctk.CTk):
             if hasattr(self, "analytics_tab"):
                 self.analytics_tab.append_server_log(f"\n[SERVER TERMINATED] Process exited with code {code}.\n")
             if hasattr(self, "inference_tab"):
-                self.inference_tab.refresh_checkpoints()
+                self.inference_tab.invalidate_checkpoints_cache()
+                if self.active_view == "inference":
+                    self.inference_tab.refresh_checkpoints(force=True)
             self.server_ctrl.set_running_state(False)
             self._sync_kpi_display()
 
@@ -1097,6 +1169,7 @@ class FLOrchestratorDashboard(ctk.CTk):
                 self.analytics_tab.append_server_log(f"[INSPECTOR] Could not load post-run client histories: {e}\n")
 
     def _start_client(self, partial_cmd: List[str]):
+        self._ensure_analytics_workspace()
         python_exe = self.active_venv
         server_addr = self.entry_client_server_addr.get().strip() or "127.0.0.1:8080"
         cmd = self.client_ctrl.build_command(python_exe, server_address=server_addr)
@@ -1159,7 +1232,9 @@ class FLOrchestratorDashboard(ctk.CTk):
             if hasattr(self, "analytics_tab"):
                 self.analytics_tab.append_client_log(f"\n[CLIENT TERMINATED] Process exited with code {code}.\n")
             if hasattr(self, "inference_tab"):
-                self.inference_tab.refresh_checkpoints()
+                self.inference_tab.invalidate_checkpoints_cache()
+                if self.active_view == "inference":
+                    self.inference_tab.refresh_checkpoints(force=True)
             self.client_ctrl.set_running_state(False)
             self._sync_kpi_display()
 
