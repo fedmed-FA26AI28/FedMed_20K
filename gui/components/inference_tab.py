@@ -1510,10 +1510,15 @@ class InferenceTab(ctk.CTkFrame):
         box_size = 220
         orig_w, orig_h = pil_img.size
         disp = pil_img.convert("RGB")
-        if max(orig_w, orig_h) <= 64:
-            disp = disp.resize((box_size, box_size), Image.Resampling.NEAREST)
-        else:
-            disp.thumbnail((box_size, box_size), Image.Resampling.LANCZOS)
+        max_dim = max(orig_w, orig_h)
+        if max_dim > 0:
+            scale = box_size / float(max_dim)
+            new_size = (
+                max(1, int(round(orig_w * scale))),
+                max(1, int(round(orig_h * scale))),
+            )
+            resample = Image.Resampling.NEAREST if max_dim <= 64 else Image.Resampling.LANCZOS
+            disp = disp.resize(new_size, resample)
 
         default_fixed = bool(self.engine.inspection.img_size_fixed) if self.engine.inspection is not None else False
         loaded_fixed = (
